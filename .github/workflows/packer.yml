@@ -1,13 +1,28 @@
 ---
 name: 'Packer image build'
 
-# Manual only. The 6-hourly schedule, change detection and publishing come in IH-210 slice 5.
-# Without inputs, a run builds an image and gates it. With image_id, it gates that image by hand and builds nothing.
+# Every 6 hours, a run applies retention, decides whether to build, and if so builds, gates and publishes.
+# By hand (workflow_dispatch): the same, with force_build to build whatever upstream did; retention_dry_run to only
+# report what retention would do; or image_id to gate that image by hand, which builds and publishes nothing.
 on:  # yamllint disable-line rule:truthy
+  schedule:
+    # 03:17, 09:17, 15:17 and 21:17 UTC: three hours from infrahouse-ubuntu-pro's runs at 00:00, 06:00, 12:00 and
+    # 18:00 on the same runners, and off the top of the hour, when GitHub's scheduler is busiest.
+    - cron: "17 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
+      force_build:
+        description: "Build, gate and publish even if nothing upstream changed."
+        required: false
+        default: false
+        type: boolean
+      retention_dry_run:
+        description: "Only say what retention would do in each region; change nothing and build nothing."
+        required: false
+        default: false
+        type: boolean
       image_id:
-        description: "Gate this image instead of building one. Empty: build an image, then gate it."
+        description: "Gate this image by hand; build and publish nothing. Empty: a normal run."
         required: false
         default: ""
         type: string
@@ -33,32 +48,43 @@ env:
 
 jobs:
   build:
-    name: 'Build and gate image'
-    # Packer builds into the VPC in the CI/CD account and reaches the build instance over SSH, so the job has
-    # to land on a runner in that account. Without the environment label the org's production runners match
-    # too, and the build dies waiting for SSH before any provisioner runs.
+    name: 'Build, gate and publish image'
+    # Packer builds into the VPC in the CI/CD account and reaches the build instance over SSH, so the job has to land
+    # on a runner in that account. Without the environment label the org's production runners match too, and the
+    # build dies waiting for SSH before any provisioner runs.
     runs-on: ["self-hosted", "Linux", "noble", "environment:development"]
-    # The build and the gate each assume the role for their own one-hour session (its MaxSessionDuration), and
-    # each step's timeout keeps it inside that session: 45 minutes for the build, 30 for the gate. The rest is for
-    # the cleanup, which assumes the role once more.
-    timeout-minutes: 90
+    # Each phase assumes the role for its own one-hour session (its MaxSessionDuration), and each step's timeout keeps
+    # it inside that session: 15 + 5 minutes for retention and change detection, 45 for the build, 30 for the gate,
+    # 50 for publishing. The rest is for the cleanup, which assumes the role once more.
+    timeout-minutes: 170
 
     defaults:
       run:
         shell: bash
 
     env:
-      # Tags everything the build and the gate launch, so the last step can find it whatever happened before.
+      # Tags everything the build and the gate launch, so the last step can find it whatever happened before. The
+      # image carries it too, and publish refuses an image without this run's.
       BUILD_ID: "${{ github.run_id }}-${{ github.run_attempt }}"
+      # Empty on a scheduled run: GitHub gives it no inputs.
+      IMAGE_ID_INPUT: ${{ inputs.image_id }}
+      EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
+      FORCE_BUILD: ${{ inputs.force_build }}
+      RETENTION_DRY_RUN: ${{ inputs.retention_dry_run }}
 
     steps:
       - name: Check the inputs
-        env:
-          IMAGE_ID: ${{ inputs.image_id }}
-          EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
         run: |
-          if [[ -n "$EXPECTED_KERNEL" && -z "$IMAGE_ID" ]]; then
+          if [[ -n "$EXPECTED_KERNEL" && -z "$IMAGE_ID_INPUT" ]]; then
               echo "expected_kernel needs image_id: a build's image is gated against its own kernel_version tag" >&2
+              exit 1
+          fi
+          if [[ -n "$IMAGE_ID_INPUT" && ( "$FORCE_BUILD" == "true" || "$RETENTION_DRY_RUN" == "true" ) ]]; then
+              echo "image_id gates an image by hand: it goes with neither force_build nor retention_dry_run" >&2
+              exit 1
+          fi
+          if [[ "$FORCE_BUILD" == "true" && "$RETENTION_DRY_RUN" == "true" ]]; then
+              echo "retention_dry_run changes nothing and builds nothing: it doesn't go with force_build" >&2
               exit 1
           fi
 
@@ -73,9 +99,46 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Configure AWS Credentials
-        id: credentials
+      # Retention and change detection share one session: together they're bounded at 20 minutes.
+      - name: Configure AWS Credentials for retention and change detection
+        id: retention-credentials
         if: inputs.image_id == ''
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          role-session-name: packer-retention
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Before the build, not after: retention frees public-image slots, and the slot this run's image needs has to
+      # exist when it's published. It runs on every scheduled run, those that build nothing included, so images age
+      # out by the clock. continue-on-error, with the last step failing the job: a housekeeping failure must not
+      # hold back an image with security updates (infrahouse-ubuntu-pro's run 33904005088). The run still ends red.
+      - name: Apply image retention
+        id: retention
+        if: inputs.image_id == ''
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          args=(--region "$AWS_REGION")
+          if [[ "$RETENTION_DRY_RUN" == "true" ]]; then
+              args+=(--dry-run)
+          fi
+          python packer-build.py retention "${args[@]}"
+
+      - name: Decide whether to build
+        id: detect
+        if: inputs.image_id == '' && inputs.retention_dry_run != true
+        timeout-minutes: 5
+        run: |
+          args=(--region "$AWS_REGION" --github-output "$GITHUB_OUTPUT")
+          if [[ "$FORCE_BUILD" == "true" ]]; then
+              args+=(--force)
+          fi
+          python packer-build.py detect "${args[@]}"
+
+      - name: Configure AWS Credentials for the build
+        id: credentials
+        if: steps.detect.outputs.build == 'true'
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
@@ -83,12 +146,12 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Packer init
-        if: inputs.image_id == ''
+        if: steps.detect.outputs.build == 'true'
         run: packer init .
 
       - name: Packer build
         id: build
-        if: inputs.image_id == ''
+        if: steps.detect.outputs.build == 'true'
         # A build takes about 10 minutes; packer.pkr.hcl bounds each phase.
         timeout-minutes: 45
         run: |
@@ -99,6 +162,7 @@ jobs:
       # The gate gets a session of its own: it must not depend on how much of the first one the build used.
       - name: Configure AWS Credentials for the gate
         id: gate-credentials
+        if: inputs.image_id != '' || steps.build.outcome == 'success'
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
@@ -106,17 +170,36 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Test gate
+        id: gate
+        if: inputs.image_id != '' || steps.build.outcome == 'success'
         # A gate takes about 3 minutes; al2023_ecs/gate.py bounds each wait, about 20 minutes in all.
         timeout-minutes: 30
         env:
           IMAGE_ID: ${{ inputs.image_id || steps.build.outputs.image_id }}
-          EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
         run: |
           args=(--region "$AWS_REGION" --build-id "$BUILD_ID" --image-id "$IMAGE_ID")
           if [[ -n "$EXPECTED_KERNEL" ]]; then
               args+=(--expected-kernel "$EXPECTED_KERNEL")
           fi
           python packer-build.py gate "${args[@]}"
+
+      # Only this run's build, and only after its gate passed in this run. A gate by hand never publishes.
+      - name: Configure AWS Credentials for publishing
+        id: publish-credentials
+        if: inputs.image_id == '' && steps.build.outcome == 'success' && steps.gate.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          role-session-name: packer-publish
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Publish
+        if: inputs.image_id == '' && steps.build.outcome == 'success' && steps.gate.outcome == 'success'
+        # Copies to the three other regions run at once; al2023_ecs/publish.py waits up to 40 minutes for them.
+        timeout-minutes: 50
+        env:
+          IMAGE_ID: ${{ steps.build.outputs.image_id }}
+        run: python packer-build.py publish --region "$AWS_REGION" --image-id "$IMAGE_ID" --build-id "$BUILD_ID"
 
       # packer-build.py already removes what a failed build or gate leaves. The next two steps also run when the job
       # is cancelled or times out, when the build or the gate may have been killed before it could. A fresh session
@@ -133,3 +216,19 @@ jobs:
       - name: Remove what the build and the gate left behind
         if: always() && steps.cleanup-credentials.outcome == 'success'
         run: python packer-build.py cleanup --region "$AWS_REGION" --build-id "$BUILD_ID"
+
+      # Deliberately last: retention ran first so the slots it freed were there for publishing, and change detection
+      # still decided on whatever it could read. This reports what they couldn't do, without having blocked the rest.
+      - name: Fail if retention or change detection didn't complete
+        if: always() && (steps.retention.outcome == 'failure' || steps.detect.outputs.complete == 'false')
+        env:
+          RETENTION: ${{ steps.retention.outcome }}
+          DETECTION_COMPLETE: ${{ steps.detect.outputs.complete }}
+        run: |
+          if [[ "$RETENTION" == "failure" ]]; then
+              echo "::error::Image retention failed; see the 'Apply image retention' step."
+          fi
+          if [[ "$DETECTION_COMPLETE" == "false" ]]; then
+              echo "::error::Change detection couldn't read every value; see the 'Decide whether to build' step."
+          fi
+          exit 1
