@@ -12,10 +12,12 @@ to its image's release: `dnf upgrade` on it never sees a newer release's fixes. 
 image with them, the way [infrahouse-ubuntu-pro](https://github.com/infrahouse/infrahouse-ubuntu-pro) does
 for Ubuntu.
 
-Today the build runs by hand, and the image is private to the build account, in us-west-1 only. Every image is
-tested before it can be used: a [test gate](#the-test-gate) boots it as an ECS container instance and checks its
-kernel. Publishing images that passed to other accounts and regions, and building on a schedule, are still to
-come ([IH-210](https://linear.app/infrahouse/issue/IH-210)).
+Every 6 hours a run checks whether AWS's recommended ECS image or the newest AL2023 release moved past the newest
+published image, and if so builds a new one. Every image is tested before it's published: a
+[test gate](#the-test-gate) boots it as an ECS container instance and checks its kernel. An image that passed is
+copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, and its ID written to
+`/infrahouse/al2023-ecs/latest/x86_64` in each ([Finding the image](#finding-the-image)). Images age out by
+[retention](#retention) ([IH-210](https://linear.app/infrahouse/issue/IH-210)).
 
 ## Features
 
@@ -28,32 +30,43 @@ come ([IH-210](https://linear.app/infrahouse/issue/IH-210)).
 * Registers a private image in us-west-1, tagged with its base image, AL2023 release and kernel
 * Gates the image: boots it, registers its ECS agent to a test cluster, runs a task, and checks the kernel the
   task sees is the one the image is tagged with. The verdict goes on the image; a failed gate fails the run
+* Publishes only an image that passed the gate in the same run: public in us-west-1, us-east-1, us-east-2 and
+  us-west-2, with its ID in each region's `/infrahouse/al2023-ecs/latest/x86_64`
+* Builds only when upstream moved: AWS's recommended ECS image, or a newer AL2023 release
+* Retires images by age, never by count, and never the newest published one or the one "latest" names
 * Leaves no instance, key pair, security group, container instance or task behind, whether the build and the
   gate succeed, fail or are cancelled
-* GitHub Actions workflow, manual dispatch only; it can also gate a given image by hand
+* GitHub Actions workflow every 6 hours; by hand it can force a build, dry-run retention, or gate a given image
 
 ## Build Flow
 
-1. **GitHub Actions** (`.github/workflows/packer.yml`) runs on manual dispatch, on a runner in the build account
-2. **packer-build.py** prepares the build:
+1. **GitHub Actions** (`.github/workflows/packer.yml`) runs [every 6 hours](#schedule-and-manual-runs), on a runner
+   in the build account
+2. **packer-build.py retention** applies [retention](#retention) in the four regions
+3. **packer-build.py detect** decides whether to build ([change detection](#change-detection)). If not, the run
+   ends here
+4. **packer-build.py** prepares the build:
    - reads AWS's recommended image from `/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id`
    - reads the build's subnet, security group and SSH key from `/infrahouse/al2023-ecs/args`
    - names the image and computes its tags
-3. **Packer** (`packer.pkr.hcl`) launches a build instance from AWS's image
-4. **provision.sh** `PHASE=patch` runs **al2023_ecs/patch.py** `apply` on the instance:
+5. **Packer** (`packer.pkr.hcl`) launches a build instance from AWS's image
+6. **provision.sh** `PHASE=patch` runs **al2023_ecs/patch.py** `apply` on the instance:
    - reads the newest AL2023 release from the `latest` repositories
    - applies that release's security updates, holding the excluded packages back
    - moves the release lock to that release
    - checks the result (see [What the build checks](#what-the-build-checks))
-5. The instance reboots. `PHASE=verify` checks it runs the patched kernel and removes the old one
-6. `PHASE=cleanup` removes what the instance's life left on disk: the ECS agent's state, cloud-init's record
+7. The instance reboots. `PHASE=verify` checks it runs the patched kernel and removes the old one
+8. `PHASE=cleanup` removes what the instance's life left on disk: the ECS agent's state, cloud-init's record
    of the instance, SSH host keys, `authorized_keys`, logs and caches, the machine ID
-7. Packer registers the image, private, in us-west-1
-8. **packer-build.py** tags the image and its snapshot with the release and kernel the provisioner applied,
+9. Packer registers the image, private, in us-west-1
+10. **packer-build.py** tags the image and its snapshot with the release and kernel the provisioner applied,
    removes anything the build left behind, and prints the package versions before and after
-9. **packer-build.py gate** runs the [test gate](#the-test-gate) on the new image, in a step of its own with a
+11. **packer-build.py gate** runs the [test gate](#the-test-gate) on the new image, in a step of its own with a
    fresh session, and records its verdict on the image. A failed gate fails the run
-10. The workflow's last steps remove anything the build or the gate left behind
+12. **packer-build.py publish** [publishes](#publishing) the image, only if it passed the gate in this run: copies
+    in the three other regions, public in all four, and its ID in each region's "latest"
+13. The workflow's last steps remove anything the build or the gate left behind, and fail the run if retention or
+    change detection didn't complete
 
 ## What the Build Changes
 
@@ -115,9 +128,9 @@ The build stops, and registers no image, when:
 
 ## The Test Gate
 
-The gate decides whether an image may ever be published: the publishing step (slice 5 of IH-210) takes only
-images whose `gate_verdict` is `passed`. It runs right after Packer registers the image, in the same workflow run,
-and needs nothing over SSH (`al2023_ecs/gate.py`):
+The gate decides whether an image may ever be published: [publishing](#publishing) takes only the image this run
+built, and only once its `gate_verdict` is `passed`. It runs right after Packer registers the image, in the same
+workflow run, and needs nothing over SSH (`al2023_ecs/gate.py`):
 
 1. Read the gate's resources from `/infrahouse/al2023-ecs/gate`: cluster, task definition, container name, log
    group and stream prefix, subnet, security group and instance profile
@@ -168,7 +181,8 @@ neither passes nor fails the image. The build role can only tag images tagged `c
 ### Gating an image by hand
 
 From the workflow, with the build role: dispatch it with `image_id`, and `expected_kernel` if the image isn't
-to be checked against its own `kernel_version` tag. Such a run builds nothing.
+to be checked against its own `kernel_version` tag. Such a run builds nothing, publishes nothing and skips
+retention: a gate by hand never makes an image public, even when it passes.
 
 ```bash
 gh workflow run packer.yml -f image_id=ami-xxx
@@ -179,6 +193,115 @@ Or locally, with credentials that have the gate's rights:
 
 ```bash
 python packer-build.py gate --image-id ami-xxx [--expected-kernel <uname -r>] [--build-id <id>]
+```
+
+## Change Detection
+
+A run builds when one of these holds (`al2023_ecs/detect.py`):
+
+| Trigger | Compared with |
+|---------|---------------|
+| The run is forced (`force_build`) | Nothing |
+| No image is published yet | Nothing |
+| AWS recommends another ECS image (`/aws/service/ecs/.../recommended/image_id`) | The published `base_image_id` |
+| The `latest` repositories offer a newer AL2023 release | The published `al2023_release` |
+
+"Published" means public and `gate_verdict = passed`, in the build region: the comparison is with what was
+published, not with what was last built, so a build, gate or publish that failed is tried again by the next run.
+
+The newest release is found the way the build instance finds it, the newest `system-release` of AL2023 in the
+`latest` repositories, but on the runner, without dnf or an instance (`al2023_ecs/release.py`): it reads the
+mirror list `/etc/yum.repos.d/amazonlinux.repo` gives dnf on an instance in the build region, the first mirror's
+`repodata/repomd.xml`, and the `primary` metadata it names, checked against repomd's sha256 checksum.
+
+A value that can't be read is no signal, never a reason to build: AWS's parameter, the repositories, what's
+published, or a tag of the published image. A release older than the published image's is a stale answer and no
+signal either. A trigger that could be read still decides. The step logs why it builds or why it doesn't
+(`Building: ...` or `Nothing to build: ...`), and when something couldn't be read, the run ends red after doing
+everything else.
+
+## Publishing
+
+`packer-build.py publish` (`al2023_ecs/publish.py`) runs only after the gate passed in the same run, and refuses
+anything but this run's image: owned by the account, named and tagged `created_by` as this pipeline does, tagged
+with this run's `build_id`, `gate_verdict = passed`, available and unencrypted. Then:
+
+1. It copies the image to each region in the build arguments' `ami_regions`: us-east-1, us-east-2 and us-west-2.
+   `CopyImage` itself tags each copy `created_by = infrahouse-al2023-ecs`, on the image and on its snapshots, and
+   copies the source's other tags (`gate_verdict` among them) onto the image. The role can only publish, deregister
+   and delete what carries `created_by`, and can't add it afterwards
+2. It waits until every copy is available, up to 40 minutes for all of them together, and logs each copy's time.
+   Each copy must still be tagged `created_by` and `passed`, and unencrypted
+3. Region by region, the copy regions first and the build region last, it makes the image public (the group
+   `all`, nothing else) and then writes its ID to the region's `/infrahouse/al2023-ecs/latest/x86_64`
+
+So no region's "latest" ever names an image that isn't public, passed and available there. And since the build
+region's image goes public last, a run that fails anywhere before leaves nothing new published in the build
+region: change detection sees no new published image, and the next run builds and publishes again. The regions
+published before the failure keep the new image, public and in "latest"; the others keep their previous one. If
+the very last step, the build region's "latest", fails, the build region's image is made private again, for the
+same reason. A copy a failed run left private is deleted by retention after a week.
+
+## Finding the Image
+
+In each of the four regions, from the build account:
+
+```bash
+aws ssm get-parameter --name /infrahouse/al2023-ecs/latest/x86_64 --query Parameter.Value --output text
+```
+
+From any account, the newest public image of this pipeline:
+
+```bash
+aws ec2 describe-images --owners 303467602807 --filters "Name=name,Values=infrahouse-al2023-ecs-x86_64-*" \
+    --query 'sort_by(Images, &CreationDate)[-1].[ImageId,Name]' --output text
+```
+
+## Retention
+
+`packer-build.py retention` (`al2023_ecs/retention.py`) runs first in every run, those that build nothing
+included, so images age out by the clock. Modeled on ubuntu-pro's `ami_retention.py`, it goes by age, never by
+count, in each of the four regions on its own:
+
+| Image | Public until | Deregistered, with its snapshots, at |
+|-------|--------------|--------------------------------------|
+| Published (public and passed) | 14 days | 90 days |
+| Never published: gate failed, `pending` or never run; a copy a failed run left private | Never public | 7 days |
+
+In each region, the newest published image and the one "latest" names are kept, public, at any age. A private
+image that passed and is younger than 14 days was never published (only retention makes a published image
+private, and only at 14 days); one older than that was, and is kept until 90 days for rollback.
+
+Before deregistering an image, retention checks with a dry run that every snapshot can be deleted, and leaves the
+image alone if one can't: a snapshot is orphaned once its image is gone. A public image is made private before
+it's deregistered. Only this account's images, tagged `created_by = infrahouse-al2023-ecs` and named
+`infrahouse-al2023-ecs-x86_64-<build time>`, are touched; never ubuntu-pro's. A region that fails is reported and
+the others still run; the run then ends red, after building and publishing.
+
+Each region reports its public images, every pipeline's, against the "Public AMIs" quota, and warns within two of
+it. The windows are sized from that quota:
+
+* The quota is 20 public images per region in the four regions (Service Quotas `L-0E3CBAB9`, December 2026), shared
+  with ubuntu-pro, which uses 9 or 10 (9 published in the 30 days to 2026-12-06, public for 30 days).
+* In the 90 days to 2026-12-06, AWS's recommended ECS image changed 17 times and AL2023 shipped 23 releases: at most
+  40 builds, 0.44 a day; 0.47 a day in the busiest 60 days.
+* 14 days public: 14 x 0.47 + 1 (the newest, exempt) = 7.6, so at most 8 of ours, and 18 of 20 in all.
+* 7 days for images never published: a week to look into a failed gate or publish, and shorter than the 14, as
+  the rule above needs. 90 days to deregister: ubuntu-pro's rollback depth, at the cost of snapshot storage.
+
+A dry run (`retention_dry_run`, or `--dry-run`) says what it would unpublish and delete in each region, checks the
+real run would be allowed to, and changes nothing.
+
+## Schedule and Manual Runs
+
+The workflow runs at 03:17, 09:17, 15:17 and 21:17 UTC: three hours from ubuntu-pro's runs (every 6 hours at :00)
+on the same runners, and off the top of the hour. Runs never overlap (`concurrency`). By hand:
+
+```bash
+gh workflow run packer.yml                               # what a scheduled run does
+gh workflow run packer.yml -f force_build=true           # build, gate and publish even with nothing new
+gh workflow run packer.yml -f retention_dry_run=true     # only say what retention would do
+gh workflow run packer.yml -f image_id=ami-xxx           # gate an image by hand; nothing is published
 ```
 
 ## Image Tags
@@ -197,7 +320,10 @@ The image and its snapshot carry:
 | `kernel_version` | `6.1.192-240.417.amzn2023.x86_64` | After registration |
 | `gate_verdict` | `passed`; on the image only | By the [test gate](#the-test-gate) |
 
-The image name is `infrahouse-al2023-ecs-<architecture>-<UTC build time>`, so names sort by build time.
+A copy in another region carries the same tags on the image, copied with it, and `created_by` on its snapshots.
+
+The image name is `infrahouse-al2023-ecs-<architecture>-<UTC build time>`, so names sort by build time; a copy
+has its source's name.
 `created_by` and `build_id` are Packer's run tags, which it also puts on the image at `CreateImage`.
 The release and kernel are tagged after Packer registers the image, because only the provisioner knows them.
 The build role's permission to change or delete an instance, image or snapshot is conditioned on `created_by`.
@@ -217,25 +343,28 @@ out: they deregister the container instances of the run's hosts from the gate's 
 hosts. A task the gate couldn't stop ends with its host (the role can't list tasks). They assume the role again
 first, so the cleanup never runs on an expired session.
 
-The build and the gate each assume the role for their own one-hour session. The build step's 45-minute timeout
-and the gate step's 30-minute timeout keep each inside its session; the job's timeout is 90 minutes. Each
-provisioner phase has its own timeout, so a hung build fails inside Packer, which cleans up as for any other
-failure, and each of the gate's waits has its bound (10 minutes for the registration, 5 for the task, 1 for its
-log line, 5 for the termination).
+Each phase assumes the role for its own one-hour session: retention and change detection together (15 and 5
+minutes), the build (45), the gate (30) and publishing (50); the step timeouts keep each inside its session, and the
+job's timeout is 170 minutes. Each provisioner phase has its own timeout, so a hung build fails inside Packer,
+which cleans up as for any other failure, and each of the gate's waits has its bound (10 minutes for the
+registration, 5 for the task, 1 for its log line, 5 for the termination).
 
 ## AWS Integration
 
 | Resource | Details |
 |----------|---------|
-| Region | us-west-1, in the CI/CD account |
+| Regions | Build and gate in us-west-1, in the CI/CD account; published in us-west-1, us-east-1, us-east-2, us-west-2 |
 | Authentication | OIDC (GitHub Actions), role `ih-tf-infrahouse-al2023-ecs-github` |
-| SSM: `/infrahouse/al2023-ecs/args` | The build network (SecureString JSON), see below |
+| SSM: `/infrahouse/al2023-ecs/args` | The build network and the copy regions (SecureString JSON), see below |
 | SSM: `/infrahouse/al2023-ecs/gate` | The test gate's resources (String JSON), see below |
+| SSM: `/infrahouse/al2023-ecs/latest/x86_64` | In each of the four regions: the image published there |
 | SSM: `/aws/service/ecs/.../recommended/image_id` | AWS's recommended ECS-optimized AL2023 image |
 
 The role, the args parameter and the network it names (subnet, security group, SSH key pair) come from
-aws-control-303467602807. The parameter holds `subnet_id`, `security_group_id`, `ssh_keypair_name` and
-`ssh_private_key`, like ubuntu-pro's `/infrahouse/ubuntu-pro/args`.
+aws-control-303467602807. The parameter holds `region`, `subnet_id`, `security_group_id`, `ssh_keypair_name`,
+`ssh_private_key` and `ami_regions` (the copy regions, without the build region), like ubuntu-pro's
+`/infrahouse/ubuntu-pro/args`. Terraform creates each region's "latest" with the value `none` and ignores changes
+to it; the pipeline writes it.
 
 The build role needs `ssm:GetParameter` on both parameters, what Packer needs to launch an instance and
 register an image (`ec2:RunInstances`, `ec2:CreateImage`, `ec2:Describe*`, `ec2:CreateTags` on the instance,
@@ -251,20 +380,33 @@ gate's task definition in that cluster, `ecs:DescribeTasks` and `ecs:StopTask` t
 log group, and `ec2:CreateTags` on its own images for the verdict. The account has `tagResourceAuthorization` on
 and the role has no `ecs:TagResource`, so the gate never tags a task.
 
+To publish and retire images, in the four regions and only on what it created: `ec2:CopyImage` from its own images
+in us-west-1, with `created_by` on the copy and its snapshots at creation; the launch permission for the group
+`all`, added and removed, only while an image is tagged `created_by` and `gate_verdict = passed`;
+`ec2:DeregisterImage` and `ec2:DeleteSnapshot` on what's tagged `created_by`; and `ssm:GetParameter` and
+`ssm:PutParameter` on the four "latest" parameters. The four regions allow public images (infrahouse-ubuntu-pro's
+Terraform unblocks them), and EBS encryption by default is off in each: a copy made with it on would be encrypted,
+and couldn't be public.
+
 ## Key Files
 
 | File | Purpose |
 |------|---------|
 | `packer.pkr.hcl` | Packer template: build instance, provisioner phases, private image |
-| `packer-build.py` | Entry point: `build`, `gate` and `cleanup` commands |
+| `packer-build.py` | Entry point: `retention`, `detect`, `build`, `gate`, `publish` and `cleanup` commands |
 | `al2023_ecs/build.py` | Runs Packer, tags the image with what was applied, removes what a build left |
+| `al2023_ecs/catalog.py` | This pipeline's images in a region; which are published |
+| `al2023_ecs/detect.py` | Change detection: whether a run builds |
 | `al2023_ecs/gate.py` | The test gate: boots the image in ECS, checks its kernel, records the verdict |
 | `al2023_ecs/image.py` | The base image lookup, the image name and tags |
 | `al2023_ecs/patch.py` | Runs on the build instance: release selection, security upgrade, the checks |
+| `al2023_ecs/publish.py` | Copies, makes public and advertises an image that passed the gate |
+| `al2023_ecs/release.py` | The newest AL2023 release, read on the runner from the repositories' metadata |
+| `al2023_ecs/retention.py` | Age-based retention in the four regions |
 | `provision.sh` | Runs on the build instance: the phases, and the cleanup before imaging |
-| `.github/workflows/packer.yml` | The build and gate workflow, manual dispatch only |
+| `.github/workflows/packer.yml` | The workflow: every 6 hours, and by hand |
 | `.github/workflows/python-CI.yml` | Lint and unit tests on pull requests |
-| `tests/` | pytest suite: release selection, exclude list, name and tags, leftovers, the gate |
+| `tests/` | pytest suite: the build, the gate, change detection, publishing and retention |
 
 `al2023_ecs/patch.py` runs on the build instance with its own `python3` (3.9 on AL2023), so it uses only the
 standard library and `dnf`. CI runs its tests on 3.9 too.
@@ -286,13 +428,19 @@ python packer-build.py build --subnet-id subnet-xxx
 # Gate the image the build printed (the workflow does this right after the build)
 python packer-build.py gate --image-id ami-xxx --build-id <build id>
 
+# What the workflow does around the build: retention (dry run first), change detection, publishing
+python packer-build.py retention --dry-run
+python packer-build.py detect
+python packer-build.py publish --image-id ami-xxx --build-id <build id>
+
 # Remove what a build or a gate left behind (the workflow's last step does this)
 python packer-build.py cleanup --build-id <build id>
 python packer-build.py cleanup --build-id <build id> --temporary-network   # for a --subnet-id build
 ```
 
 `build` prints the new image's ID, and logs the package versions before and after. It doesn't gate the image:
-`gate` does, and the image isn't to be used until its `gate_verdict` is `passed`.
+`gate` does, and the image isn't to be used until its `gate_verdict` is `passed`. `publish` takes only an image
+carrying the given `--build-id` and `gate_verdict = passed`.
 
 ## Development
 
