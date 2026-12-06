@@ -16,7 +16,7 @@ import logging
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional
 
-from botocore.exceptions import ClientError, WaiterError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from al2023_ecs.build import BUILD_ID_TAG, BuildLeftovers
 from al2023_ecs.image import CREATED_BY
@@ -720,11 +720,13 @@ class ImageGate:  # pylint: disable=too-many-instance-attributes
         ]
         failures = []
         # Each step runs whatever happened to the one before: a host that can't be deregistered is still
-        # terminated, and the sweep by build_id catches what a failed step missed.
+        # terminated, and the sweep by build_id catches what a failed step missed. BotoCoreError covers a call
+        # that never reached AWS (no connection, a timeout) and the termination waiter giving up; ClientError,
+        # one AWS refused.
         for description, step in steps:
             try:
                 step()
-            except (ClientError, WaiterError) as error:
+            except (BotoCoreError, ClientError) as error:
                 LOG.error("Couldn't %s: %s", description, error)
                 failures.append(f"couldn't {description}: {error}")
         if failures:

@@ -14,7 +14,14 @@ import re
 from typing import Any, Dict, List, Optional
 
 import pytest
-from botocore.exceptions import ClientError, WaiterError
+from botocore.exceptions import (
+    BotoCoreError,
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+    WaiterError,
+)
 
 from al2023_ecs.gate import (
     VERDICT_FAILED,
@@ -102,6 +109,10 @@ class Scenario:  # pylint: disable=too-few-public-methods,too-many-instance-attr
         self.describe_tasks_error: Optional[str] = None
         self.fail_deregister = False
         self.fail_terminate = False
+        # Botocore errors of a call that doesn't reach AWS: StopTask's, and every ECS call's once the gate has
+        # read the task's log, which is when the test is over and only the cleanup calls ECS.
+        self.stop_task_error: Optional[BotoCoreError] = None
+        self.ecs_lost_after_log: Optional[BotoCoreError] = None
         for key, value in overrides.items():
             assert hasattr(self, key), key
             setattr(self, key, value)
@@ -234,11 +245,13 @@ class FakeLogs:  # pylint: disable=too-few-public-methods
 
     def __init__(self):
         self.streams: Dict[str, List[str]] = {}
+        self.reads = 0
 
     def get_log_events(self, logGroupName, logStreamName, startFromHead):  # pylint: disable=invalid-name
         """The stream's events, or ResourceNotFoundException as AWS answers for a stream never written."""
         assert logGroupName == LOG_GROUP
         assert startFromHead
+        self.reads += 1
         if logStreamName not in self.streams:
             raise _client_error("ResourceNotFoundException", "GetLogEvents")
         return {"events": [{"timestamp": 0, "message": line} for line in self.streams[logStreamName]]}
@@ -281,6 +294,7 @@ class FakeECS:
 
     def deregister_container_instance(self, cluster, containerInstance, force):  # pylint: disable=invalid-name
         """Deregister, or refuse as a role without the right would."""
+        self._reach()
         assert cluster == CLUSTER
         if self._scenario.fail_deregister:
             raise _client_error("AccessDeniedException", "DeregisterContainerInstance")
@@ -290,11 +304,13 @@ class FakeECS:
 
     def describe_container_instances(self, cluster, containerInstances):  # pylint: disable=invalid-name
         """The container instances asked for."""
+        self._reach()
         assert cluster == CLUSTER
         return {"containerInstances": [self.container_instances[arn] for arn in containerInstances], "failures": []}
 
     def describe_tasks(self, cluster, tasks):
         """The tasks asked for, as their hosts' agents last reported them."""
+        self._reach()
         assert cluster == CLUSTER
         if self._scenario.describe_tasks_error:
             raise _client_error(self._scenario.describe_tasks_error, "DescribeTasks")
@@ -304,6 +320,7 @@ class FakeECS:
 
     def list_container_instances(self, cluster, filter):  # pylint: disable=redefined-builtin
         """Container instances matching the cluster query ``ec2InstanceId == <id>``."""
+        self._reach()
         assert cluster == CLUSTER
         match = re.fullmatch(r"ec2InstanceId == (i-[0-9a-f]+)", filter)
         assert match, filter
@@ -318,6 +335,7 @@ class FakeECS:
 
     def run_task(self, **kwargs):
         """Place the task on the host its placement constraint names, or fail to place it."""
+        self._reach()
         self.run_task_calls.append(kwargs)
         if self._scenario.placement_failures:
             return {"tasks": [], "failures": self._scenario.placement_failures}
@@ -333,13 +351,20 @@ class FakeECS:
 
     def stop_task(self, cluster, task, reason):
         """Stop a task: its container is killed, so it has no exit code of its own."""
+        self._reach()
         assert cluster == CLUSTER
         assert reason
+        if self._scenario.stop_task_error is not None:
+            raise self._scenario.stop_task_error
         self.stopped.append(task)
         self._ec2.timeline.append(f"stop {task}")
         self.tasks[task].update(lastStatus="STOPPED", desiredStatus="STOPPED", stoppedReason=reason)
 
     # --- How the fake world moves on ---
+
+    def _reach(self) -> None:
+        if self._scenario.ecs_lost_after_log is not None and self._logs.reads:
+            raise self._scenario.ecs_lost_after_log
 
     def _finish(self, task: Dict) -> None:
         if task["lastStatus"] == "STOPPED" or self._scenario.stop_delay is None:
@@ -598,6 +623,41 @@ def test_gate_that_cannot_deregister_still_terminates_and_fails():
     world = World(Scenario(fail_deregister=True))
     with pytest.raises(GateCleanupError, match="AccessDeniedException"):
         world.gate().run()
+    assert world.ec2.live_instances() == []
+    assert world.ec2.verdicts(IMAGE_ID) == [VERDICT_PENDING, VERDICT_FAILED]
+
+
+ECS_ENDPOINT = f"https://ecs.{REGION}.amazonaws.com/"
+UNREACHABLE = {
+    "endpoint connection error": EndpointConnectionError(endpoint_url=ECS_ENDPOINT),
+    "read timeout": ReadTimeoutError(endpoint_url=ECS_ENDPOINT),
+    "connect timeout": ConnectTimeoutError(endpoint_url=ECS_ENDPOINT),
+}
+
+
+@pytest.mark.parametrize("error", UNREACHABLE.values(), ids=UNREACHABLE.keys())
+def test_gate_that_cannot_reach_ecs_to_stop_the_task_still_deregisters_and_terminates(error):
+    """StopTask that doesn't reach AWS is a cleanup failure, not the end of the cleanup."""
+    world = World(Scenario(stop_delay=None, stop_task_error=error))
+    with pytest.raises(GateCleanupError, match="couldn't stop the gate's task") as raised:
+        world.gate().run()
+    assert isinstance(raised.value.__context__, GateFailure)
+    (host,) = [instance["InstanceId"] for instance in world.ec2.instances]
+    assert world.ec2.timeline == [f"deregister {host}", f"terminate {host}"]
+    assert world.ec2.live_instances() == []
+    assert world.ecs.active_container_instances() == []
+    assert world.ec2.verdicts(IMAGE_ID) == [VERDICT_PENDING, VERDICT_FAILED]
+
+
+@pytest.mark.parametrize("error", UNREACHABLE.values(), ids=UNREACHABLE.keys())
+def test_gate_that_loses_ecs_during_the_cleanup_still_terminates_the_host(error):
+    """ECS out of reach, EC2 not: the host can't be deregistered, so it's still terminated, and the gate fails."""
+    world = World(Scenario(ecs_lost_after_log=error))
+    with pytest.raises(GateCleanupError, match="couldn't deregister the host") as raised:
+        world.gate().run()
+    assert f"couldn't deregister what build {BUILD_ID} left" in str(raised.value)
+    (host,) = [instance["InstanceId"] for instance in world.ec2.instances]
+    assert world.ec2.timeline == [f"terminate {host}"]
     assert world.ec2.live_instances() == []
     assert world.ec2.verdicts(IMAGE_ID) == [VERDICT_PENDING, VERDICT_FAILED]
 
