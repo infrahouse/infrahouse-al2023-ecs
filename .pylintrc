@@ -1,0 +1,10 @@
+[MAIN]
+load-plugins=pylint.extensions.docparams
+py-version=3.9
+
+[FORMAT]
+max-line-length=120
+
+[DESIGN]
+max-args=8
+max-positional-arguments=8

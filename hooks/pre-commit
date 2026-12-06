@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Installed by `make install-hooks`: refuses a commit that CI's `make lint` would fail.
+set -euo pipefail
+
+make lint

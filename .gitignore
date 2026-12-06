@@ -1,0 +1,9 @@
+.idea
+.venv
+.claude/*.local.json
+__pycache__/
+.pytest_cache/
+# Packer build outputs, written to the repository root by packer-build.py
+manifest.json
+build-facts.json
+packer_cache/

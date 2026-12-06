@@ -1,0 +1,8 @@
+[tool.black]
+line-length = 120
+# al2023_ecs/patch.py runs on the build instance's python3, which is 3.9 on AL2023.
+target-version = ["py39"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
