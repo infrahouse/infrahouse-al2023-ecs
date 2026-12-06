@@ -28,7 +28,8 @@ copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, a
 * Publishes only an image that passed the gate in the same run: public in us-west-1, us-east-1, us-east-2 and
   us-west-2, with its ID in each region's `/infrahouse/al2023-ecs/latest/x86_64`
 * Builds only when upstream moved: AWS's recommended ECS image, or a newer AL2023 release
-* Retires images by age, never by count, and never the newest published one or the one "latest" names
+* Retires images by age, never by count, and never the newest published one or the one "latest" names. A
+  replaced image stays public for 14 days after it's replaced
 * Leaves no instance, key pair, security group, container instance or task behind, whether the build and the
   gate succeed, fail or are cancelled
 * GitHub Actions workflow every 6 hours; by hand it can force a build, dry-run retention, or gate a given image
@@ -258,12 +259,19 @@ count, in each of the four regions on its own:
 
 | Image | Public until | Deregistered, with its snapshots, at |
 |-------|--------------|--------------------------------------|
-| Published (public and passed) | 14 days | 90 days |
-| Never published: gate failed, `pending` or never run; a copy a failed run left private | Never public | 7 days |
+| Published (public and passed) | 14 days after it's replaced | 90 days old, once it's private |
+| Never published: gate failed, `pending` or never run; a copy a failed run left private | Never public | 7 days old |
+
+An image is replaced when the next newer image is published in its region. The 14 days count from when that image
+was created; for a copy, that's when it was copied, a minute or so before it was made public. They don't count from
+the image's own age: an image that was the newest for a month still stays public for 14 days after a new one comes
+out, so a launch template that names it keeps launching until its owner applies again. Only a published image
+replaces another; a newer one that failed the gate, or a copy a failed run left private, doesn't.
 
 In each region, the newest published image and the one "latest" names are kept, public, at any age. A private
 image that passed and is younger than 14 days was never published (only retention makes a published image
-private, and only at 14 days); one older than that was, and is kept until 90 days for rollback.
+private, and only 14 days after a newer image was created, so when it's older than that); one older than that was,
+and is kept until 90 days for rollback.
 
 Before deregistering an image, retention checks with a dry run that every snapshot can be deleted, and leaves the
 image alone if one can't: a snapshot is orphaned once its image is gone. A public image is made private before
@@ -278,7 +286,9 @@ it. The windows are sized from that quota:
   with ubuntu-pro, which uses 9 or 10 (9 published in the 30 days to 2026-12-06, public for 30 days).
 * In the 90 days to 2026-12-06, AWS's recommended ECS image changed 17 times and AL2023 shipped 23 releases: at most
   40 builds, 0.44 a day; 0.47 a day in the busiest 60 days.
-* 14 days public: 14 x 0.47 + 1 (the newest, exempt) = 7.6, so at most 8 of ours, and 18 of 20 in all.
+* 14 days public after the replacement: each public image of ours but the newest is matched to the one that
+  replaced it, a different one for each, published in the last 14 days. So 14 x 0.47 + 1 (the newest, exempt) =
+  7.6, at most 8 of ours, and 18 of 20 in all.
 * 7 days for images never published: a week to look into a failed gate or publish, and shorter than the 14, as
   the rule above needs. 90 days to deregister: ubuntu-pro's rollback depth, at the cost of snapshot storage.
 
