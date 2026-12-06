@@ -119,10 +119,13 @@ build {
     destination = local.patch_script
   }
 
+  // Each phase has a timeout: a stuck cloud-init or dnf fails the build here, and Packer cleans up as for any
+  // failure, rather than holding the job until the workflow's timeout. Phases take a few minutes each.
   provisioner "shell" {
     execute_command  = local.provision
     script           = "provision.sh"
     environment_vars = ["PHASE=patch", "PATCH_SCRIPT=${local.patch_script}", "FACTS_FILE=${local.facts_file}"]
+    timeout          = "15m"
   }
 
   // Boot the patched kernel, so the next phase can prove the image boots it.
@@ -139,7 +142,8 @@ build {
     script              = "provision.sh"
     environment_vars    = ["PHASE=verify", "PATCH_SCRIPT=${local.patch_script}", "FACTS_FILE=${local.facts_file}"]
     pause_before        = "30s"
-    start_retry_timeout = "10m"
+    start_retry_timeout = "5m"
+    timeout             = "10m"
   }
 
   provisioner "file" {
@@ -153,6 +157,7 @@ build {
     execute_command  = local.provision
     script           = "provision.sh"
     environment_vars = ["PHASE=cleanup", "PATCH_SCRIPT=${local.patch_script}", "FACTS_FILE=${local.facts_file}"]
+    timeout          = "5m"
   }
 
   post-processor "manifest" {

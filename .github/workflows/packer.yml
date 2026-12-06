@@ -27,7 +27,9 @@ jobs:
     # to land on a runner in that account. Without the environment label the org's production runners match
     # too, and the build dies waiting for SSH before any provisioner runs.
     runs-on: ["self-hosted", "Linux", "noble", "environment:development"]
-    timeout-minutes: 90
+    # Inside the role's one-hour session (its MaxSessionDuration), so the build, and Packer's own cleanup when the
+    # timeout cancels it, still have credentials. A build takes about 10 minutes; packer.pkr.hcl bounds each phase.
+    timeout-minutes: 45
 
     defaults:
       run:
@@ -63,8 +65,18 @@ jobs:
       - name: Packer build
         run: python packer-build.py build --region "$AWS_REGION" --build-id "$BUILD_ID"
 
-      # packer-build.py already removes what a failed build leaves. This step also runs when the job is
-      # cancelled or times out, when the step above may have been killed before it could.
-      - name: Remove what the build left behind
+      # packer-build.py already removes what a failed build leaves. The next two steps also run when the job is
+      # cancelled or times out, when the build step may have been killed before it could. A fresh session first:
+      # the cleanup must not depend on how much of the first one the build used.
+      - name: Configure AWS Credentials for the cleanup
+        id: cleanup-credentials
         if: always() && steps.credentials.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          role-session-name: packer-build-cleanup
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Remove what the build left behind
+        if: always() && steps.cleanup-credentials.outcome == 'success'
         run: python packer-build.py cleanup --region "$AWS_REGION" --build-id "$BUILD_ID"

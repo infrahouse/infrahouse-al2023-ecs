@@ -131,8 +131,11 @@ The build role's permission to change or delete an instance, image or snapshot i
 Everything a build launches carries a `build_id` tag: the instance, its volume, and the key pair and security
 group Packer creates for a build without the pipeline's own. Packer removes them when a step fails
 (`-on-error=cleanup`). After every build, failed or not, `packer-build.py` looks for anything still tagged
-with the build's ID and removes it, in case Packer was killed first. The workflow's last step does the same
-with `if: always()`, so it also runs when the job is cancelled or times out.
+with the build's ID and removes it, in case Packer was killed first. The workflow's last steps do the same
+with `if: always()`, so they also run when the job is cancelled or times out, and they assume the role again
+first, so the cleanup never runs on an expired session. The job's 45-minute timeout stays inside the role's
+one-hour session, and each provisioner phase has its own timeout, so a hung build fails inside Packer, which
+cleans up as for any other failure.
 
 ## AWS Integration
 
