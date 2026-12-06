@@ -7,15 +7,23 @@ image a few days old.
 
 A published image (public, and passed the gate) goes through two stages:
 
-* after :data:`PUBLIC_DAYS` it stops being public. It stays registered, and this account can still launch it;
-* after :data:`DELETE_DAYS` it's deregistered and its snapshots are deleted.
+* :data:`PUBLIC_DAYS` after it was replaced, it stops being public. It stays registered, and this account can still
+  launch it;
+* once it's private and :data:`DELETE_DAYS` old, it's deregistered and its snapshots are deleted.
+
+An image is replaced when the next newer image is published in its region; the time counts from when that image was
+created, which for a copy is when it was copied, minutes before it was published. Counting from the replacement,
+not from the image's own age, is what lets a launch template that names an image keep launching for
+:data:`PUBLIC_DAYS` after a newer one comes out, even when the image was the newest for longer than that. Only a
+published image replaces another: a newer one that failed the gate, or a copy a failed run left private, doesn't.
 
 An image that was never published (its gate failed, it's still ``pending``, it was never gated, or it's a copy a
 failed run left private) is deregistered with its snapshots after :data:`NEVER_PUBLISHED_DAYS`. Which images were
 never published is told from the image alone: one that isn't public now and didn't pass the gate never was; one
 that passed but isn't public, and is younger than :data:`PUBLIC_DAYS`, never was either, because only retention
-makes a published image private, and only at that age. :data:`NEVER_PUBLISHED_DAYS` is shorter than
-:data:`PUBLIC_DAYS` so that such an image is deleted before it could pass for one retention unpublished.
+makes a published image private, and only :data:`PUBLIC_DAYS` after a newer image was created, so when it's older
+than that. :data:`NEVER_PUBLISHED_DAYS` is shorter than :data:`PUBLIC_DAYS` so that such an image is deleted before
+it could pass for one retention unpublished.
 
 In each region, two images are exempt from every stage at any age: the newest published image, and the one
 "latest" names. That's referential integrity, not retention: a quiet spell must not leave a region with nothing
@@ -51,17 +59,23 @@ LOG = logging.getLogger(__name__)
 # 2026-12-06, AWS's recommended image changed 17 times and AL2023 shipped 23 releases: at most 40 builds, 0.44 a
 # day; the busiest 60 days had 28, 0.47 a day. Each build that passes the gate is one public image per region.
 #
-#     public images of ours <= PUBLIC_DAYS x 0.47 + 1 (the newest, exempt past PUBLIC_DAYS) = 14 x 0.47 + 1 = 7.6
+# An image of ours is public while it's the newest published one, and until PUBLIC_DAYS after the next one was
+# published. Each public image other than the newest is matched to the image that replaced it, a different one for
+# each, published in the last PUBLIC_DAYS:
+#
+#     public images of ours <= PUBLIC_DAYS x 0.47 + 1 (the newest, exempt) = 14 x 0.47 + 1 = 7.6
 #
 # so at most 8, and 8 + 10 = 18 of 20, two slots spare. Size it from published images, never from runs: the
 # schedule runs every 6 hours and mostly builds nothing.
 
-#: Days a published image stays public: how long an image ID pinned in someone's launch template keeps launching,
-#: and what bounds this pipeline's share of the "Public AMIs" quota.
+#: Days a published image stays public after a newer one was published in its region: how long an image ID in
+#: someone's launch template keeps launching after it's replaced, and what bounds this pipeline's share of the
+#: "Public AMIs" quota.
 PUBLIC_DAYS = 14
 
-#: Days before a published image is deregistered and its snapshots deleted. Between PUBLIC_DAYS and this, it's
-#: private and this account can still launch it: rollback that costs only snapshot storage. ubuntu-pro's value.
+#: Age at which a published image that's no longer public is deregistered and its snapshots deleted. Until then,
+#: it's private and this account can still launch it: rollback that costs only snapshot storage. ubuntu-pro's
+#: value.
 DELETE_DAYS = 90
 
 #: Days before an image that was never published is deregistered with its snapshots: a week to look into a failed
@@ -129,6 +143,7 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
         latest = LatestImage(self._ssm, self._architecture).read()
         images = PipelineImages(self._ec2, self._architecture).all()
         exempt = self._exemptions(images, latest)
+        replaced = self._replacements(images)
         LOG.info(
             "%s: %d images; exempt: %s",
             self._region,
@@ -142,7 +157,7 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
         for image in images:
             if image.image_id in exempt:
                 continue
-            stage, reason = self._action(image)
+            stage, reason = self._action(image, replaced.get(image.image_id))
             if stage == "keep":
                 LOG.info("%s: %s %s (%s): %s", self._region, self._verb(stage), image.image_id, image.name, reason)
                 done[stage] += 1
@@ -175,10 +190,12 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
 
     # --- Private methods ---
 
-    def _action(self, image: PipelineImage) -> Tuple[str, str]:
+    def _action(self, image: PipelineImage, replaced_at: Optional[datetime]) -> Tuple[str, str]:
         """
         What retention does with an image that isn't exempt, and why.
 
+        :param image: The image.
+        :param replaced_at: When the next newer published image in the region was created; ``None`` if there's none.
         :return: ``keep``, ``unpublish`` or ``delete``, and the reason, with the image's age and next stage.
         """
         if image.state == "pending":
@@ -186,7 +203,8 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
             return "keep", "being created or copied"
         age = image.age(self._now)
         if image.is_public or (image.is_passed and age >= timedelta(days=PUBLIC_DAYS)):
-            return self._published_action(image, age)
+            replaced = self._now - replaced_at if replaced_at is not None else None
+            return self._published_action(image, age, replaced)
         why = f"never published ({self._never_published_why(image)}), {age.days} days old"
         if age >= timedelta(days=NEVER_PUBLISHED_DAYS):
             return "delete", why
@@ -262,15 +280,48 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
         return "passed, but never made public"
 
     @staticmethod
-    def _published_action(image: PipelineImage, age: timedelta) -> Tuple[str, str]:
+    def _published_action(image: PipelineImage, age: timedelta, replaced: Optional[timedelta]) -> Tuple[str, str]:
+        """
+        What retention does with a published image, public or no longer.
+
+        :param image: The image.
+        :param age: How old it is.
+        :param replaced: How long ago it was replaced; ``None`` if nothing published is newer.
+        :return: ``keep``, ``unpublish`` or ``delete``, and the reason.
+        """
         days = age.days
-        if age >= timedelta(days=DELETE_DAYS):
-            return "delete", f"published, {days} days old"
         if not image.is_public:
+            if age >= timedelta(days=DELETE_DAYS):
+                return "delete", f"published, {days} days old"
             return "keep", f"published and now private, {days} days old; deleted at {DELETE_DAYS} days"
-        if age >= timedelta(days=PUBLIC_DAYS):
-            return "unpublish", f"public, {days} days old"
-        return "keep", f"public, {days} days old; private at {PUBLIC_DAYS} days"
+        if replaced is None:
+            # Every published image but the newest, which is exempt, has a newer published one. Only an image that's
+            # public without having passed the gate, which the role can't make, may have none: it goes by its age.
+            replaced, why = age, f"public, {days} days old, and nothing published is newer"
+        else:
+            why = f"public, {days} days old, replaced {replaced.days} days ago"
+        if replaced < timedelta(days=PUBLIC_DAYS):
+            return "keep", f"{why}; private {PUBLIC_DAYS} days after that"
+        if age >= timedelta(days=DELETE_DAYS):
+            return "delete", why
+        return "unpublish", why
+
+    @staticmethod
+    def _replacements(images: List[PipelineImage]) -> Dict[str, datetime]:
+        """
+        When each image was replaced: when the next newer published image was created.
+
+        :param images: The region's images, newest first.
+        :return: Image ID to the time it was replaced; images with nothing published after them have no entry.
+        """
+        replaced: Dict[str, datetime] = {}
+        newer: Optional[datetime] = None
+        for image in images:
+            if newer is not None:
+                replaced[image.image_id] = newer
+            if image.is_published:
+                newer = image.created
+        return replaced
 
     def _public_images(self) -> int:
         count = 0
@@ -368,8 +419,8 @@ class Retention:  # pylint: disable=too-few-public-methods
         :raises RetentionError: When a region failed, after every region was tried. It names the regions.
         """
         LOG.info(
-            "Retention%s: published images stop being public after %d days and are deleted after %d; images never "
-            "published are deleted after %d",
+            "Retention%s: published images stop being public %d days after a newer one is published, and are "
+            "deleted at %d days old; images never published are deleted after %d",
             " (dry run)" if self._dry_run else "",
             PUBLIC_DAYS,
             DELETE_DAYS,
