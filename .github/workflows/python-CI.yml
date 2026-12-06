@@ -1,0 +1,56 @@
+---
+name: Python Continuous Integration
+
+on:  # yamllint disable-line rule:truthy
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: 'Lint and unit tests'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # make lint runs `packer fmt` and `packer validate` on the template.
+      - name: Set up Packer
+        uses: hashicorp/setup-packer@v3
+        with:
+          version: "1.14.3"
+
+      - name: Install dependencies
+        run: make bootstrap
+
+      - name: Linters
+        run: make lint
+
+      - name: Unit tests
+        run: make test
+
+  instance-python:
+    # al2023_ecs/patch.py doesn't run on the runner: Packer uploads it to the build instance and runs it with
+    # that instance's python3, which is 3.9 on AL2023. Its tests run on 3.9 too, so code that only 3.10+
+    # understands fails here rather than in a build.
+    name: 'Build-instance code on Python 3.9'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+
+      - name: Install pytest
+        run: pip install "pytest ~= 8.4"
+
+      - name: Unit tests
+        run: pytest -v tests/test_patch.py

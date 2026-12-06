@@ -1,0 +1,82 @@
+---
+name: 'Packer image build'
+
+# Manual only. The 6-hourly schedule and change detection come with publishing, after the test gate
+# (IH-210, slices 4 and 5).
+on:  # yamllint disable-line rule:truthy
+  workflow_dispatch:
+
+concurrency:
+  group: packer-build
+  cancel-in-progress: false
+
+permissions:
+  id-token: write  # This is required for requesting the JWT
+  contents: read
+
+env:
+  AWS_REGION: "us-west-1"
+  # The build role in the CI/CD account, from aws-control-303467602807; infrahouse/github-role/aws names it
+  # ih-tf-<repository>-github.
+  ROLE_ARN: "arn:aws:iam::303467602807:role/ih-tf-infrahouse-al2023-ecs-github"
+
+jobs:
+  build:
+    name: 'Build image'
+    # Packer builds into the VPC in the CI/CD account and reaches the build instance over SSH, so the job has
+    # to land on a runner in that account. Without the environment label the org's production runners match
+    # too, and the build dies waiting for SSH before any provisioner runs.
+    runs-on: ["self-hosted", "Linux", "noble", "environment:development"]
+    # Inside the role's one-hour session (its MaxSessionDuration), so the build, and Packer's own cleanup when the
+    # timeout cancels it, still have credentials. A build takes about 10 minutes; packer.pkr.hcl bounds each phase.
+    timeout-minutes: 45
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      # Tags everything the build launches, so the last step can find it whatever happened before.
+      BUILD_ID: "${{ github.run_id }}-${{ github.run_attempt }}"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Configure AWS Credentials
+        id: credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          role-session-name: packer-build
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Packer init
+        run: packer init .
+
+      - name: Packer build
+        run: python packer-build.py build --region "$AWS_REGION" --build-id "$BUILD_ID"
+
+      # packer-build.py already removes what a failed build leaves. The next two steps also run when the job is
+      # cancelled or times out, when the build step may have been killed before it could. A fresh session first:
+      # the cleanup must not depend on how much of the first one the build used.
+      - name: Configure AWS Credentials for the cleanup
+        id: cleanup-credentials
+        if: always() && steps.credentials.outcome == 'success'
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          role-session-name: packer-build-cleanup
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Remove what the build left behind
+        if: always() && steps.cleanup-credentials.outcome == 'success'
+        run: python packer-build.py cleanup --region "$AWS_REGION" --build-id "$BUILD_ID"
