@@ -1,12 +1,14 @@
 """
 Tests for al2023_ecs.retention: age-based retention of this pipeline's images, in each region on its own.
 
-By age, never by count. A published image stops being public after PUBLIC_DAYS, and is deregistered with its
-snapshots after DELETE_DAYS. An image that was never published (its gate failed, it's pending, it was never
-gated, or it's a copy a failed run left private) is deleted after NEVER_PUBLISHED_DAYS. In each region the newest
-published image and the one "latest" names are never touched. Every snapshot is checked before an image is
-deregistered. Only this pipeline's images are touched: owned by the account, tagged created_by and named as the
-pipeline names them. A region that fails doesn't stop the others; the run reports it at the end.
+By age, never by count. A published image stops being public PUBLIC_DAYS after a newer one was published in
+its region, so a launch template that names it keeps launching for that long after it's replaced; it's
+deregistered with its snapshots once it's private and DELETE_DAYS old. An image that was never published (its gate
+failed, it's pending, it was never gated, or it's a copy a failed run left private) is deleted after
+NEVER_PUBLISHED_DAYS. In each region the newest published image and the one "latest" names are never touched.
+Every snapshot is checked before an image is deregistered. Only this pipeline's images are touched: owned by the
+account, tagged created_by and named as the pipeline names them. A region that fails doesn't stop the others; the
+run reports it at the end.
 """
 
 import logging
@@ -61,9 +63,13 @@ def _image(  # pylint: disable=too-many-arguments
     return aws.add_image(region, name=name or _name(days), age=timedelta(days=days), public=public, tags=tags, **kwargs)
 
 
-def _newest(aws: FakeAWS, region: str = BUILD_REGION, latest: bool = True) -> str:
-    """The newest published image, a day old, and with *latest* what the region's "latest" names."""
-    image_id = _image(aws, 1, region=region, public=True)
+#: How long ago a newest image was published, for tests where older images were replaced long enough ago to go.
+LONG_AGO = PUBLIC_DAYS + 0.5
+
+
+def _newest(aws: FakeAWS, region: str = BUILD_REGION, latest: bool = True, days: float = 1) -> str:
+    """The newest published image, *days* old, and with *latest* what the region's "latest" names."""
+    image_id = _image(aws, days, region=region, public=True)
     if latest:
         aws.parameters[region][LATEST] = image_id
     return image_id
@@ -92,10 +98,11 @@ def _messages(caplog, *words: str) -> List[str]:
 # --- The stages ---
 
 
-def test_public_image_unpublished_after_public_days():
-    """A published image older than PUBLIC_DAYS stops being public, and stays registered with its snapshot."""
+def test_public_image_unpublished_public_days_after_replacement():
+    """A published image replaced more than PUBLIC_DAYS ago stops being public, and stays registered with its
+    snapshot."""
     aws = FakeAWS()
-    _newest(aws)
+    _newest(aws, days=LONG_AGO)
     old = _image(aws, PUBLIC_DAYS + 1, public=True)
     snapshot = _snapshot(aws, BUILD_REGION, old)
     _retention(aws).run()
@@ -113,6 +120,63 @@ def test_public_image_kept_before_public_days():
     _retention(aws).run()
     assert aws.is_public(BUILD_REGION, young)
     assert not aws.events
+
+
+@pytest.mark.parametrize("days", [PUBLIC_DAYS + 30, DELETE_DAYS + 30], ids=["past PUBLIC_DAYS", "past DELETE_DAYS"])
+def test_old_image_replaced_recently_stays_public(days):
+    """An image that was the newest for a long time stays public for PUBLIC_DAYS after it's replaced, however old
+    it is: a launch template that names it keeps launching until its owner applies again."""
+    aws = FakeAWS()
+    _newest(aws, days=1)
+    old = _image(aws, days, public=True)
+    _retention(aws).run()
+    assert aws.is_public(BUILD_REGION, old)
+    assert old in aws.images[BUILD_REGION]
+    assert not aws.events
+
+
+def test_each_image_counts_from_its_own_replacement(caplog):
+    """Each image's PUBLIC_DAYS start when the next newer published image was published, not the newest."""
+    aws = FakeAWS()
+    _newest(aws, days=1)
+    replaced_recently = _image(aws, PUBLIC_DAYS - 1, public=True)  # replaced a day ago
+    replaced_before = _image(aws, PUBLIC_DAYS + 20, public=True)  # replaced PUBLIC_DAYS - 1 days ago
+    replaced_long_ago = _image(aws, PUBLIC_DAYS + 30, public=True)  # replaced PUBLIC_DAYS + 20 days ago
+    with caplog.at_level(logging.INFO):
+        _retention(aws).run()
+    assert aws.is_public(BUILD_REGION, replaced_recently)
+    assert aws.is_public(BUILD_REGION, replaced_before)
+    assert not aws.is_public(BUILD_REGION, replaced_long_ago)
+    assert aws.events == [(BUILD_REGION, "private", replaced_long_ago)]
+    assert _messages(caplog, "kept", replaced_before, f"replaced {PUBLIC_DAYS - 1} days ago")
+    assert _messages(caplog, "unpublished", replaced_long_ago, f"replaced {PUBLIC_DAYS + 20} days ago")
+
+
+@pytest.mark.parametrize(
+    "newer",
+    [{"verdict": "failed"}, {"verdict": "pending"}, {"verdict": None}, {"verdict": "passed"}],
+    ids=["gate failed", "gate pending", "never gated", "passed, never public"],
+)
+def test_only_a_published_image_replaces(newer):
+    """A newer image that was never published replaces nothing: the time counts from the next published one."""
+    aws = FakeAWS()
+    _newest(aws, days=1)
+    _image(aws, NEVER_PUBLISHED_DAYS - 1, **newer)
+    old = _image(aws, PUBLIC_DAYS + 30, public=True)
+    _retention(aws).run()
+    assert aws.is_public(BUILD_REGION, old)
+
+
+def test_replacement_is_per_region():
+    """An image is replaced by what's published in its own region, not by a newer image in another."""
+    aws = FakeAWS()
+    _newest(aws, BUILD_REGION, days=1)
+    _newest(aws, "us-east-1", days=LONG_AGO)
+    old_west = _image(aws, PUBLIC_DAYS + 1, public=True)
+    old_east = _image(aws, PUBLIC_DAYS + 1, region="us-east-1", public=True)
+    _retention(aws).run()
+    assert aws.is_public(BUILD_REGION, old_west)
+    assert not aws.is_public("us-east-1", old_east)
 
 
 def test_unpublished_image_kept_until_delete_days():
@@ -139,10 +203,10 @@ def test_deleted_after_delete_days():
 
 
 def test_public_image_past_delete_days():
-    """A public image past DELETE_DAYS stops being public before it's deregistered: a deregistered public image a
-    Recycle Bin kept would still count against the quota."""
+    """A public image past DELETE_DAYS, replaced more than PUBLIC_DAYS ago, stops being public before it's
+    deregistered: a deregistered public image a Recycle Bin kept would still count against the quota."""
     aws = FakeAWS()
-    _newest(aws)
+    _newest(aws, days=LONG_AGO)
     old = _image(aws, DELETE_DAYS + 1, public=True)
     snapshot = _snapshot(aws, BUILD_REGION, old)
     _retention(aws).run()
@@ -169,7 +233,7 @@ def test_never_by_count():
     """Many young published images are all kept: retention never counts."""
     aws = FakeAWS()
     _newest(aws)
-    # 30 images, all younger than PUBLIC_DAYS: more than the quota, and none of them old enough to touch.
+    # 30 images, all replaced less than PUBLIC_DAYS ago: more than the quota, and none of them due.
     young = [_image(aws, index * (PUBLIC_DAYS - 1) / 30, public=True) for index in range(30)]
     _retention(aws).run()
     for image_id in young:
@@ -215,7 +279,7 @@ def test_exemptions_are_per_region():
     """An image exempt in one region exempts nothing in another."""
     aws = FakeAWS()
     _newest(aws, BUILD_REGION)
-    _newest(aws, "us-east-1", latest=False)
+    _newest(aws, "us-east-1", latest=False, days=LONG_AGO)
     old_east = _image(aws, DELETE_DAYS + 1, region="us-east-1", public=True)
     # "latest" in the build region names an image ID that, in us-east-1, is a different image.
     aws.parameters["us-east-1"][LATEST] = aws.latest(BUILD_REGION)
@@ -401,7 +465,7 @@ def test_latest_unreadable_touches_nothing():
 def test_unpublish_refused():
     """A public image the role may not unpublish (it isn't tagged passed) fails its region."""
     aws = FakeAWS()
-    _newest(aws)
+    _newest(aws, days=LONG_AGO)
     stuck = _image(aws, PUBLIC_DAYS + 1, public=True, verdict="failed")
     with pytest.raises(RetentionError, match=BUILD_REGION):
         _retention(aws).run()
@@ -416,7 +480,7 @@ def test_dry_run_changes_nothing_and_says_what_it_would_do(caplog):
     aws = FakeAWS()
     planned = {}
     for region in ALL_REGIONS:
-        _newest(aws, region)
+        _newest(aws, region, days=LONG_AGO)
         planned[region] = (
             _image(aws, PUBLIC_DAYS + 1, region=region, public=True),
             _image(aws, DELETE_DAYS + 1, region=region),
@@ -442,7 +506,9 @@ def test_every_image_is_listed_with_what_happens_to_it(caplog):
     pending = _image(aws, 1, state="pending")
     with caplog.at_level(logging.INFO):
         _retention(aws, dry_run=True).run()
-    assert _messages(caplog, BUILD_REGION, "would keep", young_public, f"private at {PUBLIC_DAYS} days")
+    assert _messages(
+        caplog, BUILD_REGION, "would keep", young_public, "replaced 1 days ago", f"private {PUBLIC_DAYS} days after"
+    )
     assert _messages(caplog, BUILD_REGION, "would keep", unpublished, f"deleted at {DELETE_DAYS} days")
     assert _messages(caplog, BUILD_REGION, "would keep", failed, "gate failed", f"deleted at {NEVER_PUBLISHED_DAYS}")
     assert _messages(caplog, BUILD_REGION, "would keep", pending, "being created or copied")
@@ -455,7 +521,7 @@ def test_every_image_is_listed_with_what_happens_to_it(caplog):
 def test_real_run_summary(caplog):
     """A real run's summary says what it did."""
     aws = FakeAWS()
-    _newest(aws)
+    _newest(aws, days=LONG_AGO)
     _image(aws, PUBLIC_DAYS + 1, public=True)
     _image(aws, DELETE_DAYS + 1)
     _image(aws, 1, verdict="failed")
@@ -478,7 +544,7 @@ def test_dry_run_checks_snapshots_too():
 def test_dry_run_checks_unpublishing_too():
     """A dry run reports an image the real run couldn't unpublish."""
     aws = FakeAWS()
-    _newest(aws)
+    _newest(aws, days=LONG_AGO)
     _image(aws, PUBLIC_DAYS + 1, public=True, verdict="failed")
     with pytest.raises(RetentionError, match=BUILD_REGION):
         _retention(aws, dry_run=True).run()
@@ -488,7 +554,7 @@ def test_quota_report(caplog):
     """Each region reports how many public images the account owns, ubuntu-pro's included, against the quota."""
     aws = FakeAWS()
     for region in ALL_REGIONS:
-        _newest(aws, region)
+        _newest(aws, region, days=LONG_AGO)
     _image(aws, PUBLIC_DAYS + 1, public=True)
     for index in range(3):
         _image(aws, 1, name=f"infrahouse-ubuntu-pro-noble-17965686{index}", tags={"created_by": "x"}, public=True)
@@ -506,7 +572,7 @@ def test_quota_report(caplog):
 def test_quota_report_dry_run(caplog):
     """The dry run reports the count it would leave, not the count now as if retention had run."""
     aws = FakeAWS()
-    _newest(aws)
+    _newest(aws, days=LONG_AGO)
     _image(aws, PUBLIC_DAYS + 1, public=True)
     with caplog.at_level(logging.INFO):
         _retention(aws, dry_run=True).run()
