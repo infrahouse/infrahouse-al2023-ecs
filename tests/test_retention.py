@@ -431,6 +431,39 @@ def test_dry_run_changes_nothing_and_says_what_it_would_do(caplog):
         assert _messages(caplog, region, "would delete", to_delete, _snapshot(aws, region, to_delete))
 
 
+def test_every_image_is_listed_with_what_happens_to_it(caplog):
+    """Each region lists every image that isn't exempt, with what it does with it and when the next stage
+    comes, then a summary: so a dry run shows what it would do even when nothing is due."""
+    aws = FakeAWS()
+    newest = _newest(aws)
+    young_public = _image(aws, PUBLIC_DAYS - 3, public=True)
+    unpublished = _image(aws, PUBLIC_DAYS + 3)
+    failed = _image(aws, 2, verdict="failed")
+    pending = _image(aws, 1, state="pending")
+    with caplog.at_level(logging.INFO):
+        _retention(aws, dry_run=True).run()
+    assert _messages(caplog, BUILD_REGION, "would keep", young_public, f"private at {PUBLIC_DAYS} days")
+    assert _messages(caplog, BUILD_REGION, "would keep", unpublished, f"deleted at {DELETE_DAYS} days")
+    assert _messages(caplog, BUILD_REGION, "would keep", failed, "gate failed", f"deleted at {NEVER_PUBLISHED_DAYS}")
+    assert _messages(caplog, BUILD_REGION, "would keep", pending, "being created or copied")
+    assert not _messages(caplog, "would keep", newest)
+    assert _messages(caplog, BUILD_REGION, "would unpublish 0, would delete 0, would keep 4, 1 exempt, 0 failed")
+    for region in COPY_REGIONS:
+        assert _messages(caplog, region, "would unpublish 0, would delete 0, would keep 0, 0 exempt, 0 failed")
+
+
+def test_real_run_summary(caplog):
+    """A real run's summary says what it did."""
+    aws = FakeAWS()
+    _newest(aws)
+    _image(aws, PUBLIC_DAYS + 1, public=True)
+    _image(aws, DELETE_DAYS + 1)
+    _image(aws, 1, verdict="failed")
+    with caplog.at_level(logging.INFO):
+        _retention(aws).run()
+    assert _messages(caplog, BUILD_REGION, "unpublished 1, deleted 1, kept 1, 1 exempt, 0 failed")
+
+
 def test_dry_run_checks_snapshots_too():
     """A dry run reports a snapshot the real run couldn't delete, instead of promising a deletion."""
     aws = FakeAWS()
