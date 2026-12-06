@@ -4,13 +4,15 @@
 """
 Build AWS's ECS-optimized Amazon Linux 2023 image with the newest AL2023 release's security updates.
 
-``python packer-build.py build`` registers a private image in the build region. ``gate`` runs the test gate
-on an image and records its verdict on it. ``cleanup`` removes what a build or a gate left behind, for the
-workflow's last step. See README.md.
+A run of the workflow calls, in order: ``retention`` (age-based retention in every publish region), ``detect``
+(whether anything upstream moved past the newest published image), ``build`` (a private image in the build
+region), ``gate`` (the test gate, which records its verdict on the image), ``publish`` (copies, public, "latest")
+and ``cleanup`` (whatever a build or a gate left behind). See README.md.
 """
 import logging
 import os
 import uuid
+from datetime import datetime, timezone
 from typing import List, Optional
 
 import boto3
@@ -18,8 +20,12 @@ import click
 from infrahouse_core.logging import setup_logging
 
 from al2023_ecs.build import ARGS_PARAMETER, BuildLeftovers, BuildNetwork, ImageBuild
+from al2023_ecs.detect import ChangeDetection
 from al2023_ecs.gate import GATE_PARAMETER, GateLeftovers, GateResources, ImageGate
 from al2023_ecs.image import BaseImage
+from al2023_ecs.publish import ImagePublisher, PublishRegions
+from al2023_ecs.release import ReleaseRepository
+from al2023_ecs.retention import Retention
 
 LOG = logging.getLogger()
 
@@ -162,6 +168,95 @@ def cleanup(region: str, build_id: str, temporary_network: bool, gate_parameter:
         # Whatever happened in the gate's cluster, the instances still go.
         removed += BuildLeftovers(ec2, build_id, temporary_network).remove()
     LOG.info("Build %s: %s", build_id, f"removed {', '.join(removed)}" if removed else "nothing left behind")
+
+
+@cli.command()
+@click.option("--region", default="us-west-1", show_default=True, help="The build region, where --args-parameter is.")
+@click.option(
+    "--architecture",
+    type=click.Choice(sorted(BaseImage.PARAMETERS)),
+    default="x86_64",
+    show_default=True,
+    help="Architecture whose images to prune.",
+)
+@click.option(
+    "--args-parameter",
+    default=ARGS_PARAMETER,
+    show_default=True,
+    help="SSM parameter with the build region and ami_regions, the regions images are copied to.",
+)
+@click.option("--dry-run", is_flag=True, help="Say what would be done in each region, and check it would be allowed.")
+def retention(region: str, architecture: str, args_parameter: str, dry_run: bool) -> None:
+    """Age-based retention in every publish region; fails if any region failed, after trying all."""
+    regions = PublishRegions.from_parameter(boto3.client("ssm", region_name=region), args_parameter, region)
+    Retention(
+        client_factory=lambda service, name: boto3.client(service, region_name=name),
+        regions=regions,
+        architecture=architecture,
+        now=datetime.now(timezone.utc),
+        dry_run=dry_run,
+    ).run()
+
+
+@cli.command()
+@click.option("--region", default="us-west-1", show_default=True, help="The build region.")
+@click.option(
+    "--architecture",
+    type=click.Choice(sorted(BaseImage.PARAMETERS)),
+    default="x86_64",
+    show_default=True,
+    help="Architecture to decide for.",
+)
+@click.option("--force", is_flag=True, help="Build whatever upstream did.")
+@click.option(
+    "--github-output",
+    type=click.Path(dir_okay=False, writable=True),
+    help="Also append build=true|false and complete=true|false to this file: the workflow's $GITHUB_OUTPUT.",
+)
+def detect(region: str, architecture: str, force: bool, github_output: Optional[str]) -> None:
+    """Decide whether to build: forced, nothing published, or upstream moved past the newest published image."""
+    decision = ChangeDetection(
+        ssm_client=boto3.client("ssm", region_name=region),
+        ec2_client=boto3.client("ec2", region_name=region),
+        repository=ReleaseRepository(region, architecture),
+        architecture=architecture,
+        force=force,
+    ).decide()
+    if github_output:
+        with open(github_output, "a", encoding="utf-8") as output:
+            output.write(decision.github_output())
+    click.echo(decision.github_output(), nl=False)
+
+
+@cli.command()
+@click.option("--region", default="us-west-1", show_default=True, help="The build region, where the image is.")
+@click.option(
+    "--architecture",
+    type=click.Choice(sorted(BaseImage.PARAMETERS)),
+    default="x86_64",
+    show_default=True,
+    help="The image's architecture.",
+)
+@click.option(
+    "--args-parameter",
+    default=ARGS_PARAMETER,
+    show_default=True,
+    help="SSM parameter with the build region and ami_regions, the regions to copy the image to.",
+)
+@click.option("--image-id", required=True, help="The image this run built, which passed the gate.")
+@click.option("--build-id", required=True, help="This run's --build-id: the image must carry it.")
+def publish(region: str, architecture: str, args_parameter: str, image_id: str, build_id: str) -> None:
+    """Copy the image to every copy region, make it public in all of them, and write each region's "latest"."""
+    regions = PublishRegions.from_parameter(boto3.client("ssm", region_name=region), args_parameter, region)
+    published = ImagePublisher(
+        client_factory=lambda service, name: boto3.client(service, region_name=name),
+        regions=regions,
+        architecture=architecture,
+        image_id=image_id,
+        build_id=build_id,
+    ).run()
+    for published_region, published_image in published.items():
+        click.echo(f"{published_region} {published_image}")
 
 
 if __name__ == "__main__":
