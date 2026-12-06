@@ -400,7 +400,10 @@ class GateHost:
         """
         if self._instance_id is None:
             return []
-        return self._cluster.deregister(self._instance_id)
+        deregistered = self._cluster.deregister(self._instance_id)
+        for arn in deregistered:
+            LOG.info("Deregistered %s of %s", arn, self._instance_id)
+        return deregistered
 
     def launch(self, image_id: str) -> str:
         """
@@ -449,6 +452,7 @@ class GateHost:
         self._ec2.get_waiter("instance_terminated").wait(
             InstanceIds=[self._instance_id], WaiterConfig=self._TERMINATION_WAIT
         )
+        LOG.info("Terminated %s", self._instance_id)
 
 
 class GateTask:
@@ -553,6 +557,7 @@ class GateTask:
             return
         self._ecs.stop_task(cluster=self._resources.cluster_name, task=self._arn, reason="Stopped by the test gate")
         self._stopped = True
+        LOG.info("Stopped task %s", self._arn)
 
     def stopped(self) -> Optional[Dict[str, Any]]:
         """

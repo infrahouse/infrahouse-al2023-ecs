@@ -9,6 +9,7 @@ gate's time bounds are tested without waiting.
 """
 
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional
 
@@ -540,6 +541,28 @@ def test_gate_stops_the_task_and_deregisters_before_terminating():
     (host,) = [instance["InstanceId"] for instance in world.ec2.instances]
     task = _only(list(world.ecs.tasks))
     assert world.ec2.timeline == [f"stop {task}", f"deregister {host}", f"terminate {host}"]
+
+
+def test_gate_logs_each_cleanup_step(caplog):
+    """The run's log says the task stopped, the container instance left the cluster and the host is gone."""
+    world = World(Scenario(stop_delay=None))
+    with caplog.at_level(logging.INFO, logger="al2023_ecs.gate"), pytest.raises(GateFailure):
+        world.gate().run()
+    (host,) = [instance["InstanceId"] for instance in world.ec2.instances]
+    task = _only(list(world.ecs.tasks))
+    container_instance = _only(world.ecs.deregistered)["containerInstance"]
+    messages = [record.getMessage() for record in caplog.records]
+    assert f"Stopped task {task}" in messages
+    assert f"Deregistered {container_instance} of {host}" in messages
+    assert f"Terminated {host}" in messages
+
+
+def test_gate_logs_no_stop_for_a_task_that_stopped_by_itself(caplog):
+    """A task that exited on its own isn't reported stopped by the gate."""
+    world = World(Scenario())
+    with caplog.at_level(logging.INFO, logger="al2023_ecs.gate"):
+        world.gate().run()
+    assert not [record for record in caplog.records if record.getMessage().startswith("Stopped task")]
 
 
 def test_gate_deregisters_a_container_instance_whose_agent_never_connected():
