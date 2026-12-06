@@ -55,8 +55,8 @@ jobs:
     runs-on: ["self-hosted", "Linux", "noble", "environment:development"]
     # Each phase assumes the role for its own one-hour session (its MaxSessionDuration), and each step's timeout keeps
     # it inside that session: 15 + 5 minutes for retention and change detection, 45 for the build, 30 for the gate,
-    # 50 for publishing. The rest is for the cleanup, which assumes the role once more.
-    timeout-minutes: 170
+    # 30 for publishing. The rest is for the cleanup, which assumes the role once more.
+    timeout-minutes: 140
 
     defaults:
       run:
@@ -195,8 +195,9 @@ jobs:
 
       - name: Publish
         if: inputs.image_id == '' && steps.build.outcome == 'success' && steps.gate.outcome == 'success'
-        # Copies to the three other regions run at once; al2023_ecs/publish.py waits up to 40 minutes for them.
-        timeout-minutes: 50
+        # Copies to the three other regions run at once, about a minute each (measured); al2023_ecs/publish.py waits
+        # up to 20 minutes for them, and making them public and writing "latest" takes seconds.
+        timeout-minutes: 30
         env:
           IMAGE_ID: ${{ steps.build.outputs.image_id }}
         run: python packer-build.py publish --region "$AWS_REGION" --image-id "$IMAGE_ID" --build-id "$BUILD_ID"

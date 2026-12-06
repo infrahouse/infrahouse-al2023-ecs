@@ -230,7 +230,7 @@ with this run's `build_id`, `gate_verdict = passed`, available and unencrypted. 
    `CopyImage` itself tags each copy `created_by = infrahouse-al2023-ecs`, on the image and on its snapshots, and
    copies the source's other tags (`gate_verdict` among them) onto the image. The role can only publish, deregister
    and delete what carries `created_by`, and can't add it afterwards
-2. It waits until every copy is available, up to 40 minutes for all of them together, and logs each copy's time.
+2. It waits until every copy is available, up to 20 minutes for all of them together, and logs each copy's time.
    Each copy must still be tagged `created_by` and `passed`, and unencrypted
 3. Region by region, the copy regions first and the build region last, it makes the image public (the group
    `all`, nothing else) and then writes its ID to the region's `/infrahouse/al2023-ecs/latest/x86_64`
@@ -241,6 +241,19 @@ region: change detection sees no new published image, and the next run builds an
 published before the failure keep the new image, public and in "latest"; the others keep their previous one. If
 the very last step, the build region's "latest", fails, the build region's image is made private again, for the
 same reason. A copy a failed run left private is deleted by retention after a week.
+
+The first real publish (run 47689708223, 2026-12-06) measured the copies of the 30 GiB image from us-west-1:
+
+| Region | Copy available after |
+|--------|----------------------|
+| us-east-1 | 1 min 05 s |
+| us-east-2 | 1 min 05 s |
+| us-west-2 | 1 min 04 s |
+
+They run at once, so publishing took 70 seconds from the first `CopyImage` to the build region's "latest". AWS
+gives standard copies no completion bound, so the wait is bounded at 20 minutes, about 18 times the measurement,
+and the publish step at 30, inside its one-hour session. A copy slower than that fails the run before anything is
+public, and the next run tries again.
 
 ## Finding the Image
 
@@ -289,8 +302,9 @@ it. The windows are sized from that quota:
 * 7 days for images never published: a week to look into a failed gate or publish, and shorter than the 14, as
   the rule above needs. 90 days to deregister: ubuntu-pro's rollback depth, at the cost of snapshot storage.
 
-A dry run (`retention_dry_run`, or `--dry-run`) says what it would unpublish and delete in each region, checks the
-real run would be allowed to, and changes nothing.
+Each region logs every image that isn't exempt with what happens to it (kept, unpublished or deleted) and when its
+next stage comes, then a summary line. A dry run (`retention_dry_run`, or `--dry-run`) logs the same as "would
+keep", "would unpublish" and "would delete", checks the real run would be allowed to, and changes nothing.
 
 ## Schedule and Manual Runs
 
@@ -344,8 +358,8 @@ hosts. A task the gate couldn't stop ends with its host (the role can't list tas
 first, so the cleanup never runs on an expired session.
 
 Each phase assumes the role for its own one-hour session: retention and change detection together (15 and 5
-minutes), the build (45), the gate (30) and publishing (50); the step timeouts keep each inside its session, and the
-job's timeout is 170 minutes. Each provisioner phase has its own timeout, so a hung build fails inside Packer,
+minutes), the build (45), the gate (30) and publishing (30); the step timeouts keep each inside its session, and the
+job's timeout is 140 minutes. Each provisioner phase has its own timeout, so a hung build fails inside Packer,
 which cleans up as for any other failure, and each of the gate's waits has its bound (10 minutes for the
 registration, 5 for the task, 1 for its log line, 5 for the termination).
 

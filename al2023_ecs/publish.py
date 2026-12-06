@@ -165,9 +165,11 @@ class ImagePublisher:  # pylint: disable=too-many-instance-attributes
     :param sleep: Sleeps for the given seconds; :func:`time.sleep` when None.
     """
 
-    #: Seconds the copies get to become available. A copy to another US region normally takes minutes; the real
-    #: runs measured them (see README.md).
-    COPY_TIMEOUT = 40 * 60
+    #: Seconds the copies get to become available, all three together. Measured on 2026-12-06 (run 47689708223):
+    #: each copy of the 30 GiB image was available 64 to 65 s after CopyImage, to every region, at once. AWS gives
+    #: standard copies no completion bound, so this allows about 18 times that; a copy slower still fails the run
+    #: before anything is public, and the next run builds and publishes again.
+    COPY_TIMEOUT = 20 * 60
 
     _COPY_INTERVAL = 15
 
