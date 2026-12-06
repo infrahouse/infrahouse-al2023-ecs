@@ -6,7 +6,7 @@ import pytest
 
 from al2023_ecs.image import CREATED_BY, BaseImage, ImageIdentity
 
-BASE_ID = "ami-006e53d891d958860"
+BASE_ID = "ami-0b0b0b0b0b0b0b0b0"
 BASE_NAME = "al2023-ami-ecs-hvm-2023.0.20261119-kernel-6.1-x86_64"
 BUILD_TIME = datetime(2026, 12, 6, 1, 30, 5, tzinfo=timezone.utc)
 

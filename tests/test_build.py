@@ -27,7 +27,7 @@ from al2023_ecs.build import (
 
 REGION = "us-west-1"
 BUILD_ID = "1234567890-1"
-BASE_ID = "ami-006e53d891d958860"
+BASE_ID = "ami-0b0b0b0b0b0b0b0b0"
 BASE_NAME = "al2023-ami-ecs-hvm-2023.0.20261119-kernel-6.1-x86_64"
 BUILT_ID = "ami-0123456789abcdef0"
 SNAPSHOT_ID = "snap-0123456789abcdef0"
@@ -211,7 +211,7 @@ def _tag(key: str, value: str) -> List[Dict[str, str]]:
 def _args_ssm(**overrides) -> FakeSSM:
     args = {
         "region": REGION,
-        "subnet_id": "subnet-0dbff142ba4620c5f",
+        "subnet_id": "subnet-0a0a0a0a0a0a0a0a0",
         "security_group_id": "sg-0123456789abcdef0",
         "ssh_keypair_name": "infrahouse-al2023-ecs-key",
         "ssh_private_key": PRIVATE_KEY,
@@ -234,7 +234,7 @@ def test_network_from_parameter_hands_packer_the_key_as_a_private_file():
         with open(key_file, encoding="utf-8") as key:
             assert key.read() == PRIVATE_KEY
         assert variables == {
-            "subnet_id": "subnet-0dbff142ba4620c5f",
+            "subnet_id": "subnet-0a0a0a0a0a0a0a0a0",
             "security_group_id": "sg-0123456789abcdef0",
             "ssh_keypair_name": "infrahouse-al2023-ecs-key",
             "ssh_private_key_file": key_file,
@@ -262,16 +262,16 @@ def test_network_parameter_missing_a_key_names_it_without_the_values():
 def test_network_needs_all_of_group_key_and_private_key_or_none():
     """Half a network (a group but no key) would make Packer create a key the build doesn't expect."""
     with pytest.raises(ValueError, match="all or none"):
-        BuildNetwork("subnet-0dbff142ba4620c5f", security_group_id="sg-0123456789abcdef0")
+        BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", security_group_id="sg-0123456789abcdef0")
 
 
 def test_temporary_network_lets_packer_create_key_and_group():
     """With only a subnet, Packer makes a temporary key pair and a group open to this host only."""
-    network = BuildNetwork("subnet-0dbff142ba4620c5f")
+    network = BuildNetwork("subnet-0a0a0a0a0a0a0a0a0")
     assert network.is_temporary
     with network.packer_variables() as variables:
         assert variables == {
-            "subnet_id": "subnet-0dbff142ba4620c5f",
+            "subnet_id": "subnet-0a0a0a0a0a0a0a0a0",
             "security_group_id": "",
             "ssh_keypair_name": "",
             "ssh_private_key_file": "",
@@ -471,7 +471,7 @@ def _image_build(tmp_path, ec2: FakeEC2, packer: FakePacker) -> ImageBuild:
         ssm_client=ssm,
         region=REGION,
         architecture="x86_64",
-        network=BuildNetwork("subnet-0dbff142ba4620c5f"),
+        network=BuildNetwork("subnet-0a0a0a0a0a0a0a0a0"),
         build_id=BUILD_ID,
         workdir=str(tmp_path),
         packer=packer,
