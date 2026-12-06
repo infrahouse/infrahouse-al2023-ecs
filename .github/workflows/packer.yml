@@ -1,10 +1,21 @@
 ---
 name: 'Packer image build'
 
-# Manual only. The 6-hourly schedule and change detection come with publishing, after the test gate
-# (IH-210, slices 4 and 5).
+# Manual only. The 6-hourly schedule, change detection and publishing come in IH-210 slice 5.
+# Without inputs, a run builds an image and gates it. With image_id, it gates that image by hand and builds nothing.
 on:  # yamllint disable-line rule:truthy
   workflow_dispatch:
+    inputs:
+      image_id:
+        description: "Gate this image instead of building one. Empty: build an image, then gate it."
+        required: false
+        default: ""
+        type: string
+      expected_kernel:
+        description: "With image_id: the kernel it must run, as uname -r prints it. Empty: its kernel_version tag."
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: packer-build
@@ -22,24 +33,35 @@ env:
 
 jobs:
   build:
-    name: 'Build image'
+    name: 'Build and gate image'
     # Packer builds into the VPC in the CI/CD account and reaches the build instance over SSH, so the job has
     # to land on a runner in that account. Without the environment label the org's production runners match
     # too, and the build dies waiting for SSH before any provisioner runs.
     runs-on: ["self-hosted", "Linux", "noble", "environment:development"]
-    # Inside the role's one-hour session (its MaxSessionDuration), so the build, and Packer's own cleanup when the
-    # timeout cancels it, still have credentials. A build takes about 10 minutes; packer.pkr.hcl bounds each phase.
-    timeout-minutes: 45
+    # The build and the gate each assume the role for their own one-hour session (its MaxSessionDuration), and
+    # each step's timeout keeps it inside that session: 45 minutes for the build, 30 for the gate. The rest is for
+    # the cleanup, which assumes the role once more.
+    timeout-minutes: 90
 
     defaults:
       run:
         shell: bash
 
     env:
-      # Tags everything the build launches, so the last step can find it whatever happened before.
+      # Tags everything the build and the gate launch, so the last step can find it whatever happened before.
       BUILD_ID: "${{ github.run_id }}-${{ github.run_attempt }}"
 
     steps:
+      - name: Check the inputs
+        env:
+          IMAGE_ID: ${{ inputs.image_id }}
+          EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
+        run: |
+          if [[ -n "$EXPECTED_KERNEL" && -z "$IMAGE_ID" ]]; then
+              echo "expected_kernel needs image_id: a build's image is gated against its own kernel_version tag" >&2
+              exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@v6
 
@@ -53,6 +75,7 @@ jobs:
 
       - name: Configure AWS Credentials
         id: credentials
+        if: inputs.image_id == ''
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
@@ -60,23 +83,53 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Packer init
+        if: inputs.image_id == ''
         run: packer init .
 
       - name: Packer build
-        run: python packer-build.py build --region "$AWS_REGION" --build-id "$BUILD_ID"
+        id: build
+        if: inputs.image_id == ''
+        # A build takes about 10 minutes; packer.pkr.hcl bounds each phase.
+        timeout-minutes: 45
+        run: |
+          python packer-build.py build --region "$AWS_REGION" --build-id "$BUILD_ID" \
+              --image-id-file "$RUNNER_TEMP/image-id"
+          echo "image_id=$(cat "$RUNNER_TEMP/image-id")" >> "$GITHUB_OUTPUT"
 
-      # packer-build.py already removes what a failed build leaves. The next two steps also run when the job is
-      # cancelled or times out, when the build step may have been killed before it could. A fresh session first:
-      # the cleanup must not depend on how much of the first one the build used.
+      # The gate gets a session of its own: it must not depend on how much of the first one the build used.
+      - name: Configure AWS Credentials for the gate
+        id: gate-credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.ROLE_ARN }}
+          role-session-name: packer-gate
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Test gate
+        # A gate takes about 3 minutes; al2023_ecs/gate.py bounds each wait, about 20 minutes in all.
+        timeout-minutes: 30
+        env:
+          IMAGE_ID: ${{ inputs.image_id || steps.build.outputs.image_id }}
+          EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
+        run: |
+          args=(--region "$AWS_REGION" --build-id "$BUILD_ID" --image-id "$IMAGE_ID")
+          if [[ -n "$EXPECTED_KERNEL" ]]; then
+              args+=(--expected-kernel "$EXPECTED_KERNEL")
+          fi
+          python packer-build.py gate "${args[@]}"
+
+      # packer-build.py already removes what a failed build or gate leaves. The next two steps also run when the job
+      # is cancelled or times out, when the build or the gate may have been killed before it could. A fresh session
+      # first: the cleanup must not depend on how much of the others the build and the gate used.
       - name: Configure AWS Credentials for the cleanup
         id: cleanup-credentials
-        if: always() && steps.credentials.outcome == 'success'
+        if: always() && (steps.credentials.outcome == 'success' || steps.gate-credentials.outcome == 'success')
         uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ env.ROLE_ARN }}
           role-session-name: packer-build-cleanup
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Remove what the build left behind
+      - name: Remove what the build and the gate left behind
         if: always() && steps.cleanup-credentials.outcome == 'success'
         run: python packer-build.py cleanup --region "$AWS_REGION" --build-id "$BUILD_ID"
