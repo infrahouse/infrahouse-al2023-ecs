@@ -301,6 +301,15 @@ class PackageSet:
     def __init__(self, packages: Dict[Tuple[str, str], Set[str]]):
         self._packages = packages
 
+    # --- Public properties ---
+
+    @property
+    def packages(self) -> Dict[Tuple[str, str], Set[str]]:
+        """
+        :return: ``(name, arch)`` to installed versions; a copy.
+        """
+        return {key: set(versions) for key, versions in self._packages.items()}
+
     # --- Public methods ---
 
     def as_dict(self) -> Dict[str, List[str]]:
@@ -319,9 +328,10 @@ class PackageSet:
         :return: One change per package whose versions differ, sorted by name and arch.
         """
         changes = []
-        for key in sorted(set(self._packages) | set(after._packages)):
+        later = after.packages
+        for key in sorted(set(self._packages) | set(later)):
             before_versions = self._packages.get(key, set())
-            after_versions = after._packages.get(key, set())
+            after_versions = later.get(key, set())
             if before_versions != after_versions:
                 changes.append(
                     PackageChange(key[0], key[1], tuple(sorted(before_versions)), tuple(sorted(after_versions)))

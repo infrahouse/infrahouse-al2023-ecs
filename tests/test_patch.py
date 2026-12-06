@@ -232,7 +232,7 @@ def test_package_set_round_trips_through_the_facts_file():
 # --- SecurityPatch ---
 
 
-class FakeHost:
+class FakeHost:  # pylint: disable=too-many-instance-attributes
     """
     A build instance, as far as SecurityPatch can see it.
 
@@ -264,7 +264,8 @@ class FakeHost:
     # --- the interface SecurityPatch uses ---
 
     def run(self, command: Sequence[str], allowed_exit_codes: Tuple[int, ...] = (0,), quiet: bool = False):
-        """Answer one command from the model."""
+        """Answer one command from the model. *quiet* only affects logging on a real host."""
+        del quiet
         command = list(command)
         self.commands.append(command)
         line = shlex.join(command)

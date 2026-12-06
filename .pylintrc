@@ -7,4 +7,8 @@ max-line-length=120
 
 [DESIGN]
 max-args=8
-max-positional-arguments=8
+max-positional-arguments=6
+# Small classes with one job (a selector, a manifest reader) are the point of the coding standard's
+# "classes, not module functions".
+min-public-methods=1
+max-attributes=10
