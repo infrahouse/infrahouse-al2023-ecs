@@ -1,0 +1,356 @@
+"""
+Age-based retention of this pipeline's images, modeled on infrahouse-ubuntu-pro's ``ami_retention.py``.
+
+By age, never by count: a count-based policy removes recent images exactly when builds come fastest, which is
+when recent images matter most. Retention would rather leave a region near its quota, and say so, than remove an
+image a few days old.
+
+A published image (public, and passed the gate) goes through two stages:
+
+* after :data:`PUBLIC_DAYS` it stops being public. It stays registered, and this account can still launch it;
+* after :data:`DELETE_DAYS` it's deregistered and its snapshots are deleted.
+
+An image that was never published (its gate failed, it's still ``pending``, it was never gated, or it's a copy a
+failed run left private) is deregistered with its snapshots after :data:`NEVER_PUBLISHED_DAYS`. Which images were
+never published is told from the image alone: one that isn't public now and didn't pass the gate never was; one
+that passed but isn't public, and is younger than :data:`PUBLIC_DAYS`, never was either, because only retention
+makes a published image private, and only at that age. :data:`NEVER_PUBLISHED_DAYS` is shorter than
+:data:`PUBLIC_DAYS` so that such an image is deleted before it could pass for one retention unpublished.
+
+In each region, two images are exempt from every stage at any age: the newest published image, and the one
+"latest" names. That's referential integrity, not retention: a quiet spell must not leave a region with nothing
+published, or "latest" naming something gone.
+
+Before deregistering an image, every snapshot is checked with a dry run of its deletion: deregistering is the
+point of no return, and a snapshot that can't be deleted afterwards is orphaned (ubuntu-pro's run 33904005088). The
+dry run of retention checks the same, so it never promises a deletion the real run can't do.
+
+Each region is treated on its own: a failure in one is reported, and the others still run (ubuntu-pro's run
+33904005088 stopped at the first region and left two untouched).
+"""
+
+import logging
+from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+from botocore.exceptions import BotoCoreError, ClientError
+
+from al2023_ecs.catalog import PipelineImage, PipelineImages
+from al2023_ecs.gate import VERDICT_FAILED, VERDICT_PENDING
+from al2023_ecs.publish import PUBLIC_GROUP, LatestImage, PublishRegions
+
+LOG = logging.getLogger(__name__)
+
+# How the three windows are sized (IH-210 slice 5b; README.md has the same):
+#
+# The "Public AMIs" quota is 20 in each of the four regions (Service Quotas, L-0E3CBAB9, December 2026), and
+# ubuntu-pro's images share it. ubuntu-pro published 9 images in the 30 days to 2026-12-06 and keeps each public
+# for 30 days: 9 or 10 of the 20 slots, depending on the region.
+#
+# This pipeline builds when AWS's recommended ECS image or the newest AL2023 release changes. In the 90 days to
+# 2026-12-06, AWS's recommended image changed 17 times and AL2023 shipped 23 releases: at most 40 builds, 0.44 a
+# day; the busiest 60 days had 28, 0.47 a day. Each build that passes the gate is one public image per region.
+#
+#     public images of ours <= PUBLIC_DAYS x 0.47 + 1 (the newest, exempt past PUBLIC_DAYS) = 14 x 0.47 + 1 = 7.6
+#
+# so at most 8, and 8 + 10 = 18 of 20, two slots spare. Size it from published images, never from runs: the
+# schedule runs every 6 hours and mostly builds nothing.
+
+#: Days a published image stays public: how long an image ID pinned in someone's launch template keeps launching,
+#: and what bounds this pipeline's share of the "Public AMIs" quota.
+PUBLIC_DAYS = 14
+
+#: Days before a published image is deregistered and its snapshots deleted. Between PUBLIC_DAYS and this, it's
+#: private and this account can still launch it: rollback that costs only snapshot storage. ubuntu-pro's value.
+DELETE_DAYS = 90
+
+#: Days before an image that was never published is deregistered with its snapshots: a week to look into a failed
+#: gate or a failed publish. Shorter than PUBLIC_DAYS; see the module's docstring.
+NEVER_PUBLISHED_DAYS = 7
+
+#: The "Public AMIs" quota the windows above were sized against, in each region. The build role can't read
+#: Service Quotas; the report compares with this number.
+PUBLIC_IMAGE_QUOTA = 20
+
+#: The report warns when a region has this few free public-image slots, or fewer.
+QUOTA_HEADROOM = 2
+
+
+class RetentionError(RuntimeError):
+    """Retention couldn't do something it should have; the message says where."""
+
+
+class RegionRetention:  # pylint: disable=too-many-instance-attributes
+    """
+    Retention in one region.
+
+    :param ec2_client: boto3 EC2 client in the region.
+    :param ssm_client: boto3 SSM client in the region: its "latest" parameter.
+    :param region: The region, for the log.
+    :param architecture: The images' architecture.
+    :param now: The time every age is measured at, so one run treats all images alike.
+    :param dry_run: Report and check what would be done; change nothing.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        ec2_client: Any,
+        ssm_client: Any,
+        region: str,
+        architecture: str,
+        now: datetime,
+        dry_run: bool,
+    ):
+        self._ec2 = ec2_client
+        self._ssm = ssm_client
+        self._region = region
+        self._architecture = architecture
+        self._now = now
+        self._dry_run = dry_run
+
+    # --- Public methods ---
+
+    def run(self) -> None:
+        """
+        Apply the stages to the region's images, then report the region's public images.
+
+        :raises RetentionError: When an image couldn't be unpublished or deleted, after all were tried.
+        :raises botocore.exceptions.ClientError: When the images or "latest" can't be read: nothing was touched.
+        :raises botocore.exceptions.BotoCoreError: Likewise, when a call didn't reach AWS.
+        """
+        # Read first: if what's advertised is unknown, nothing may be touched.
+        latest = LatestImage(self._ssm, self._architecture).read()
+        images = PipelineImages(self._ec2, self._architecture).all()
+        exempt = self._exemptions(images, latest)
+        LOG.info(
+            "%s: %d images; exempt: %s",
+            self._region,
+            len(images),
+            ", ".join(f"{image_id} ({why})" for image_id, why in exempt.items()) or "none",
+        )
+
+        failures: List[str] = []
+        freed = 0
+        for image in images:
+            if image.image_id in exempt:
+                continue
+            action = self._action(image)
+            if action is None:
+                continue
+            stage, reason = action
+            try:
+                if stage == "unpublish":
+                    self._unpublish(image, reason)
+                else:
+                    self._delete(image, reason)
+                freed += int(image.is_public)
+            except (BotoCoreError, ClientError, RetentionError) as error:
+                LOG.error("%s: couldn't %s %s (%s): %s", self._region, stage, image.image_id, image.name, error)
+                failures.append(f"{stage} {image.image_id}: {error}")
+        self._report(images, freed)
+        if failures:
+            raise RetentionError(f"{self._region}: " + "; ".join(failures))
+
+    # --- Private methods ---
+
+    def _action(self, image: PipelineImage) -> Optional[Tuple[str, str]]:
+        if image.state == "pending":
+            # Being created or copied right now: not retention's to touch.
+            return None
+        age = image.age(self._now)
+        days = age.days
+        was_published = image.is_public or (image.is_passed and age >= timedelta(days=PUBLIC_DAYS))
+        if was_published:
+            if age >= timedelta(days=DELETE_DAYS):
+                return "delete", f"published, {days} days old"
+            if image.is_public and age >= timedelta(days=PUBLIC_DAYS):
+                return "unpublish", f"public, {days} days old"
+            return None
+        if age >= timedelta(days=NEVER_PUBLISHED_DAYS):
+            return "delete", f"never published ({self._never_published_why(image)}), {days} days old"
+        return None
+
+    def _check_permitted(self, call: Callable[..., Any], what: str, **kwargs: Any) -> None:
+        """
+        Ask EC2 whether a call would be allowed, without making it.
+
+        EC2 answers a permitted dry run with the error ``DryRunOperation``: here that error is the success.
+
+        :raises RetentionError: When the call would be refused.
+        """
+        try:
+            call(DryRun=True, **kwargs)
+        except ClientError as error:
+            if error.response["Error"]["Code"] == "DryRunOperation":
+                return
+            raise RetentionError(f"{what} would be refused: {error}") from error
+        raise RetentionError(f"{what}: EC2 didn't answer the dry run")
+
+    def _delete(self, image: PipelineImage, reason: str) -> None:
+        # Read before deregistering: afterwards nothing names the snapshots, and they'd be billed forever.
+        snapshots = image.snapshot_ids
+        for snapshot_id in snapshots:
+            self._check_permitted(
+                self._ec2.delete_snapshot,
+                f"deleting snapshot {snapshot_id} of {image.image_id}",
+                SnapshotId=snapshot_id,
+            )
+        self._check_permitted(self._ec2.deregister_image, f"deregistering {image.image_id}", ImageId=image.image_id)
+        if image.is_public:
+            self._check_permitted(
+                self._ec2.modify_image_attribute,
+                f"unpublishing {image.image_id}",
+                ImageId=image.image_id,
+                LaunchPermission={"Remove": [{"Group": PUBLIC_GROUP}]},
+            )
+        description = f"{image.image_id} ({image.name}), snapshots {', '.join(snapshots) or 'none'}: {reason}"
+        if self._dry_run:
+            LOG.info("%s: would delete %s", self._region, description)
+            return
+        if image.is_public:
+            # Public first: a deregistered public image a Recycle Bin kept would still count against the quota.
+            self._ec2.modify_image_attribute(
+                ImageId=image.image_id, LaunchPermission={"Remove": [{"Group": PUBLIC_GROUP}]}
+            )
+        self._ec2.deregister_image(ImageId=image.image_id)
+        for snapshot_id in snapshots:
+            self._ec2.delete_snapshot(SnapshotId=snapshot_id)
+        LOG.info("%s: deleted %s", self._region, description)
+
+    def _exemptions(self, images: List[PipelineImage], latest: Optional[str]) -> Dict[str, str]:
+        exempt: Dict[str, str] = {}
+        published = [image for image in images if image.is_published]
+        if published:
+            exempt[published[0].image_id] = "the newest published"
+        if latest:
+            why = exempt.get(latest)
+            exempt[latest] = f"{why} and latest" if why else "latest"
+        return exempt
+
+    @staticmethod
+    def _never_published_why(image: PipelineImage) -> str:
+        if image.state == "failed":
+            return "its copy failed"
+        if image.verdict == VERDICT_FAILED:
+            return "its gate failed"
+        if image.verdict == VERDICT_PENDING:
+            return "its gate never finished"
+        if image.verdict is None:
+            return "never gated"
+        return "passed, but never made public"
+
+    def _public_images(self) -> int:
+        count = 0
+        for page in self._ec2.get_paginator("describe_images").paginate(Owners=["self"], ExecutableUsers=["all"]):
+            count += len(page["Images"])
+        return count
+
+    def _report(self, images: List[PipelineImage], freed: int) -> None:
+        """
+        Report the region's public images, every pipeline's: the quota counts them all.
+        """
+        public = self._public_images()
+        ours = sum(1 for image in images if image.is_public)
+        if self._dry_run:
+            after = public - freed
+            LOG.info(
+                "%s: %d public images owned by the account, %d of them this pipeline's; retention would leave %d; "
+                "quota %d",
+                self._region,
+                public,
+                ours,
+                after,
+                PUBLIC_IMAGE_QUOTA,
+            )
+        else:
+            after = public
+            LOG.info(
+                "%s: %d public images owned by the account, %d of them this pipeline's; quota %d",
+                self._region,
+                public,
+                ours - freed,
+                PUBLIC_IMAGE_QUOTA,
+            )
+        if after >= PUBLIC_IMAGE_QUOTA - QUOTA_HEADROOM:
+            LOG.warning(
+                "%s: %d of the public-image quota of %d in use: the next publish there may be refused",
+                self._region,
+                after,
+                PUBLIC_IMAGE_QUOTA,
+            )
+
+    def _unpublish(self, image: PipelineImage, reason: str) -> None:
+        description = f"{image.image_id} ({image.name}): {reason}"
+        permission = {"Remove": [{"Group": PUBLIC_GROUP}]}
+        if self._dry_run:
+            self._check_permitted(
+                self._ec2.modify_image_attribute,
+                f"unpublishing {image.image_id}",
+                ImageId=image.image_id,
+                LaunchPermission=permission,
+            )
+            LOG.info("%s: would unpublish %s", self._region, description)
+            return
+        self._ec2.modify_image_attribute(ImageId=image.image_id, LaunchPermission=permission)
+        LOG.info("%s: unpublished %s", self._region, description)
+
+
+class Retention:  # pylint: disable=too-few-public-methods
+    """
+    Retention in every publish region, each on its own.
+
+    :param client_factory: Makes a boto3 client: ``(service, region) -> client``.
+    :param regions: The publish regions: the build region first.
+    :param architecture: The images' architecture.
+    :param now: The time every age is measured at.
+    :param dry_run: Report and check what would be done; change nothing.
+    """
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        *,
+        client_factory: Callable[[str, str], Any],
+        regions: PublishRegions,
+        architecture: str,
+        now: datetime,
+        dry_run: bool,
+    ):
+        self._client = client_factory
+        self._regions = regions
+        self._architecture = architecture
+        self._now = now
+        self._dry_run = dry_run
+
+    def run(self) -> None:
+        """
+        Run every region's retention.
+
+        :raises RetentionError: When a region failed, after every region was tried. It names the regions.
+        """
+        LOG.info(
+            "Retention%s: published images stop being public after %d days and are deleted after %d; images never "
+            "published are deleted after %d",
+            " (dry run)" if self._dry_run else "",
+            PUBLIC_DAYS,
+            DELETE_DAYS,
+            NEVER_PUBLISHED_DAYS,
+        )
+        failed: Set[str] = set()
+        for region in self._regions.all_regions:
+            try:
+                RegionRetention(
+                    ec2_client=self._client("ec2", region),
+                    ssm_client=self._client("ssm", region),
+                    region=region,
+                    architecture=self._architecture,
+                    now=self._now,
+                    dry_run=self._dry_run,
+                ).run()
+            except (BotoCoreError, ClientError, RetentionError) as error:
+                LOG.error("%s: retention failed: %s", region, error)
+                failed.add(region)
+        if failed:
+            raise RetentionError(
+                f"Retention failed in {', '.join(sorted(failed))}; the other regions completed. See the log above."
+            )
