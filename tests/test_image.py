@@ -103,7 +103,7 @@ def test_build_time_must_be_utc():
 
 
 def test_tags_let_later_slices_find_the_image_and_its_base(identity):
-    """created_by finds the image and gates the build role's write permissions; base_image_id says where it came from."""
+    """created_by finds the image and gates the role's write permissions; base_image_id says where it came from."""
     assert identity.tags == {
         "Name": "infrahouse-al2023-ecs-x86_64-20261206013005",
         "created_by": "infrahouse-al2023-ecs",

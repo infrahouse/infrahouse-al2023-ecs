@@ -139,7 +139,10 @@ class FakeEC2:  # pylint: disable=too-many-instance-attributes
             {
                 "InstanceId": instance_id,
                 "State": {"Name": state},
-                "Tags": [{"Key": "build_id", "Value": build_id}, {"Key": "created_by", "Value": "infrahouse-al2023-ecs"}],
+                "Tags": [
+                    {"Key": "build_id", "Value": build_id},
+                    {"Key": "created_by", "Value": "infrahouse-al2023-ecs"},
+                ],
             }
         )
 
@@ -162,7 +165,9 @@ class FakeEC2:  # pylint: disable=too-many-instance-attributes
         """Groups tagged with the filter's build_id."""
         self.calls.append("describe_security_groups")
         wanted = {flt["Name"]: flt["Values"] for flt in Filters}
-        return {"SecurityGroups": [group for group in self.security_groups if self.tagged(group, wanted, "tag:build_id")]}
+        return {
+            "SecurityGroups": [group for group in self.security_groups if self.tagged(group, wanted, "tag:build_id")]
+        }
 
     def delete_security_group(self, GroupId):  # pylint: disable=invalid-name
         """Delete, failing while the terminated instance's network interface is still attached."""
@@ -289,7 +294,7 @@ def test_leftovers_leave_other_builds_alone(ec2):
     """Only this build's instances are touched, found by its build_id tag."""
     ec2.add_instance("i-0bbbbbbbbbbbbbbbb", build_id="another-build")
     ec2.add_instance("i-0cccccccccccccccc", state="terminated")
-    assert BuildLeftovers(ec2, BUILD_ID, temporary_network=False).remove() == []
+    assert not BuildLeftovers(ec2, BUILD_ID, temporary_network=False).remove()
     assert ec2.terminated == []
 
 
@@ -307,7 +312,9 @@ def test_leftovers_of_a_temporary_network_include_key_and_group(ec2):
     ec2.add_instance("i-0aaaaaaaaaaaaaaaa")
     ec2.security_groups.append({"GroupId": "sg-0aaaaaaaaaaaaaaaa", "Tags": _tag("build_id", BUILD_ID)})
     ec2.security_groups.append({"GroupId": "sg-0bbbbbbbbbbbbbbbb", "Tags": _tag("build_id", "another-build")})
-    ec2.key_pairs.append({"KeyPairId": "key-0aaaaaaaaaaaaaaaa", "KeyName": "packer_x", "Tags": _tag("build_id", BUILD_ID)})
+    ec2.key_pairs.append(
+        {"KeyPairId": "key-0aaaaaaaaaaaaaaaa", "KeyName": "packer_x", "Tags": _tag("build_id", BUILD_ID)}
+    )
     ec2.group_busy_attempts = 2
 
     removed = BuildLeftovers(ec2, BUILD_ID, temporary_network=True, retry_delay=0).remove()
@@ -327,7 +334,7 @@ def test_leftovers_give_up_on_a_group_that_stays_in_use(ec2):
 
 def test_leftovers_with_nothing_left(ec2):
     """The usual case: Packer cleaned up, and there is nothing to do."""
-    assert BuildLeftovers(ec2, BUILD_ID, temporary_network=True).remove() == []
+    assert not BuildLeftovers(ec2, BUILD_ID, temporary_network=True).remove()
 
 
 # --- PackerManifest ---
