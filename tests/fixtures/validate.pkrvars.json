@@ -1,0 +1,9 @@
+{
+  "region": "us-west-1",
+  "source_ami": "ami-00000000000000000",
+  "ami_name": "infrahouse-al2023-ecs-x86_64-20261206013005",
+  "ami_tags": {"created_by": "infrahouse-al2023-ecs"},
+  "run_tags": {"created_by": "infrahouse-al2023-ecs", "build_id": "validate"},
+  "subnet_id": "subnet-00000000000000000",
+  "facts_file": "build-facts.json"
+}
