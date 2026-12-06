@@ -49,7 +49,9 @@ def test_release_orders_numerically():
     assert str(Release(NEWEST_RELEASE)) == NEWEST_RELEASE
 
 
-@pytest.mark.parametrize("version", ["", "2023", "2023.12", "2023.12.2026120", "latest", " 2023.12.20261204", "2023.x.20261204"])
+@pytest.mark.parametrize(
+    "version", ["", "2023", "2023.12", "2023.12.2026120", "latest", " 2023.12.20261204", "2023.x.20261204"]
+)
 def test_release_rejects_what_is_not_a_release(version):
     """Anything but MAJOR.MINOR.YYYYMMDD is refused, so it can't reach --releasever."""
     with pytest.raises(ValueError, match="not an Amazon Linux release"):
@@ -202,8 +204,9 @@ def test_package_set_reports_upgrades_additions_and_removals():
     """The before/after report shows each changed package once, with both versions."""
     before = PackageSet.parse(RPM_BEFORE)
     after = PackageSet.parse(
-        RPM_BEFORE.replace("glibc x86_64 0:2.34-231.amzn2023.0.5", "glibc x86_64 0:2.34-231.amzn2023.0.7")
-        .replace("kernel x86_64 0:6.1.190-237.442.amzn2023", "kernel x86_64 0:6.1.192-240.417.amzn2023")
+        RPM_BEFORE.replace("glibc x86_64 0:2.34-231.amzn2023.0.5", "glibc x86_64 0:2.34-231.amzn2023.0.7").replace(
+            "kernel x86_64 0:6.1.190-237.442.amzn2023", "kernel x86_64 0:6.1.192-240.417.amzn2023"
+        )
         + "libnew x86_64 0:1.0-1.amzn2023\n"
     )
     changes = {change.name: change for change in before.changes(after)}
