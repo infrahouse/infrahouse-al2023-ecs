@@ -12,9 +12,10 @@ to its image's release: `dnf upgrade` on it never sees a newer release's fixes. 
 image with them, the way [infrahouse-ubuntu-pro](https://github.com/infrahouse/infrahouse-ubuntu-pro) does
 for Ubuntu.
 
-Today the build runs by hand, and the image is private to the build account, in us-west-1 only. Testing the
-image before use, publishing it to other accounts and regions, and building on a schedule are still to come
-([IH-210](https://linear.app/infrahouse/issue/IH-210)).
+Today the build runs by hand, and the image is private to the build account, in us-west-1 only. Every image is
+tested before it can be used: a [test gate](#the-test-gate) boots it as an ECS container instance and checks its
+kernel. Publishing images that passed to other accounts and regions, and building on a schedule, are still to
+come ([IH-210](https://linear.app/infrahouse/issue/IH-210)).
 
 ## Features
 
@@ -25,8 +26,11 @@ image before use, publishing it to other accounts and regions, and building on a
 * Boots the patched kernel, and carries no other
 * Stops the build, registering nothing, when the result isn't what this list promises
 * Registers a private image in us-west-1, tagged with its base image, AL2023 release and kernel
-* Leaves no instance, key pair or security group behind, whether the build succeeds, fails or is cancelled
-* GitHub Actions workflow, manual dispatch only
+* Gates the image: boots it, registers its ECS agent to a test cluster, runs a task, and checks the kernel the
+  task sees is the one the image is tagged with. The verdict goes on the image; a failed gate fails the run
+* Leaves no instance, key pair, security group, container instance or task behind, whether the build and the
+  gate succeed, fail or are cancelled
+* GitHub Actions workflow, manual dispatch only; it can also gate a given image by hand
 
 ## Build Flow
 
@@ -47,6 +51,9 @@ image before use, publishing it to other accounts and regions, and building on a
 7. Packer registers the image, private, in us-west-1
 8. **packer-build.py** tags the image and its snapshot with the release and kernel the provisioner applied,
    removes anything the build left behind, and prints the package versions before and after
+9. **packer-build.py gate** runs the [test gate](#the-test-gate) on the new image, in a step of its own with a
+   fresh session, and records its verdict on the image. A failed gate fails the run
+10. The workflow's last steps remove anything the build or the gate left behind
 
 ## What the Build Changes
 
@@ -106,6 +113,74 @@ The build stops, and registers no image, when:
 | The rebooted instance runs another kernel | Same, proven by booting |
 | The latest repositories offer no release, or only older ones | The answer can't be trusted |
 
+## The Test Gate
+
+The gate decides whether an image may ever be published: the publishing step (slice 5 of IH-210) takes only
+images whose `gate_verdict` is `passed`. It runs right after Packer registers the image, in the same workflow run,
+and needs nothing over SSH (`al2023_ecs/gate.py`):
+
+1. Read the gate's resources from `/infrahouse/al2023-ecs/gate`: cluster, task definition, container name, log
+   group and stream prefix, subnet, security group and instance profile
+2. Write `gate_verdict = pending` on the image
+3. Launch one host from the image: the gate's subnet, security group and instance profile; user data that sets
+   `ECS_CLUSTER` to the gate's cluster; IMDSv2 required; no key pair. The host and its volume are tagged
+   `created_by = infrahouse-al2023-ecs` and the run's `build_id` at launch
+4. Wait, up to 10 minutes, for the host's container instance to be `ACTIVE` with its agent connected
+5. Run the gate's task (`uname -r` in busybox) on that host: `RunTask` with the cluster set, a placement
+   constraint that names the host, and no tags
+6. Wait, up to 5 minutes, for the task to stop
+7. Read the task's log stream (`<prefix>/<container>/<task ID>`), waiting up to a minute for it
+8. Whatever happened: stop the task if it still runs, deregister the container instance, terminate the host and
+   wait until it's gone, then sweep by `build_id`
+9. Write `gate_verdict = passed` or `failed` on the image
+
+The image passes only if all of these hold:
+
+| Check | Fails when |
+|-------|-----------|
+| An expected kernel exists | No `kernel_version` tag, and none given by hand: the gate doesn't start |
+| The image is available | EC2 doesn't know it, or it's pending, failed or deregistered |
+| The host registers | No active, connected container instance in 10 minutes: no boot, or no ECS agent |
+| ECS places the task | `RunTask` reports a failure, such as not enough memory |
+| The task stops | It still runs after 5 minutes |
+| The container ran and exited 0 | No exit code (it never ran), or a non-zero one |
+| It printed one line | No log stream, an empty stream, or more than one line |
+| That line is the expected kernel | Anything else, compared exactly, an empty line included |
+| The gate cleaned up | The task, container instance or host couldn't be removed |
+
+### The verdict
+
+`gate_verdict` on the image:
+
+| Value | Means |
+|-------|-------|
+| (no tag) | Never gated |
+| `pending` | A gate run started and didn't finish: it was killed, or still runs. Gate the image again by hand |
+| `passed` | The last gate run proved the image boots, registers to ECS, runs a task, and runs its `kernel_version` |
+| `failed` | The last gate run didn't pass, whatever the reason, an AWS error or a cleanup failure included |
+
+A run writes the verdict only on an image this account owns, tagged `created_by = infrahouse-al2023-ecs`, and only
+when the expected kernel is the image's own `kernel_version` tag. Otherwise it runs the same test, logs why it
+records nothing, and leaves the image's tags alone. Tags on a public image are per account, so `created_by`
+alone doesn't make an image ours. A run that checks an image against another kernel tests something else, so it
+neither passes nor fails the image. The build role can only tag images tagged `created_by` anyway.
+
+### Gating an image by hand
+
+From the workflow, with the build role: dispatch it with `image_id`, and `expected_kernel` if the image isn't
+to be checked against its own `kernel_version` tag. Such a run builds nothing.
+
+```bash
+gh workflow run packer.yml -f image_id=ami-xxx
+gh workflow run packer.yml -f image_id=ami-xxx -f expected_kernel=6.1.192-240.417.amzn2023.x86_64
+```
+
+Or locally, with credentials that have the gate's rights:
+
+```bash
+python packer-build.py gate --image-id ami-xxx [--expected-kernel <uname -r>] [--build-id <id>]
+```
+
 ## Image Tags
 
 The image and its snapshot carry:
@@ -120,6 +195,7 @@ The image and its snapshot carry:
 | `base_image_name` | `al2023-ami-ecs-hvm-2023.0.20261119-kernel-6.1-x86_64` | At registration |
 | `al2023_release` | `2023.12.20261204` | After registration |
 | `kernel_version` | `6.1.192-240.417.amzn2023.x86_64` | After registration |
+| `gate_verdict` | `passed`; on the image only | By the [test gate](#the-test-gate) |
 
 The image name is `infrahouse-al2023-ecs-<architecture>-<UTC build time>`, so names sort by build time.
 `created_by` and `build_id` are Packer's run tags, which it also puts on the image at `CreateImage`.
@@ -131,11 +207,21 @@ The build role's permission to change or delete an instance, image or snapshot i
 Everything a build launches carries a `build_id` tag: the instance, its volume, and the key pair and security
 group Packer creates for a build without the pipeline's own. Packer removes them when a step fails
 (`-on-error=cleanup`). After every build, failed or not, `packer-build.py` looks for anything still tagged
-with the build's ID and removes it, in case Packer was killed first. The workflow's last steps do the same
-with `if: always()`, so they also run when the job is cancelled or times out, and they assume the role again
-first, so the cleanup never runs on an expired session. The job's 45-minute timeout stays inside the role's
-one-hour session, and each provisioner phase has its own timeout, so a hung build fails inside Packer, which
-cleans up as for any other failure.
+with the build's ID and removes it, in case Packer was killed first.
+
+The gate's host carries the same `build_id`. The gate stops its task, deregisters the host's container instance
+and terminates the host whatever happened, each step even if the one before failed, then sweeps by `build_id`.
+
+The workflow's last steps do the same with `if: always()`, so they also run when the job is cancelled or times
+out: they deregister the container instances of the run's hosts from the gate's cluster, then terminate the
+hosts. A task the gate couldn't stop ends with its host (the role can't list tasks). They assume the role again
+first, so the cleanup never runs on an expired session.
+
+The build and the gate each assume the role for their own one-hour session. The build step's 45-minute timeout
+and the gate step's 30-minute timeout keep each inside its session; the job's timeout is 90 minutes. Each
+provisioner phase has its own timeout, so a hung build fails inside Packer, which cleans up as for any other
+failure, and each of the gate's waits has its bound (10 minutes for the registration, 5 for the task, 1 for its
+log line, 5 for the termination).
 
 ## AWS Integration
 
@@ -144,6 +230,7 @@ cleans up as for any other failure.
 | Region | us-west-1, in the CI/CD account |
 | Authentication | OIDC (GitHub Actions), role `ih-tf-infrahouse-al2023-ecs-github` |
 | SSM: `/infrahouse/al2023-ecs/args` | The build network (SecureString JSON), see below |
+| SSM: `/infrahouse/al2023-ecs/gate` | The test gate's resources (String JSON), see below |
 | SSM: `/aws/service/ecs/.../recommended/image_id` | AWS's recommended ECS-optimized AL2023 image |
 
 The role, the args parameter and the network it names (subnet, security group, SSH key pair) come from
@@ -156,19 +243,28 @@ volume, image and snapshot), and `ec2:TerminateInstances` and `ec2:StopInstances
 `created_by = infrahouse-al2023-ecs`. A build without the pipeline's network (`--subnet-id`, below) also creates
 and deletes a key pair and a security group.
 
+The test gate's cluster (`infrahouse-al2023-ecs-gate`), task definition, log group, security group and the host's
+instance profile also come from aws-control-303467602807, which writes them to `/infrahouse/al2023-ecs/gate`.
+For the gate, the build role needs `iam:PassRole` on the host's role (to EC2 only), `ecs:ListContainerInstances`,
+`ecs:DescribeContainerInstances` and `ecs:DeregisterContainerInstance` in the gate's cluster, `ecs:RunTask` of the
+gate's task definition in that cluster, `ecs:DescribeTasks` and `ecs:StopTask` there, read access to the gate's
+log group, and `ec2:CreateTags` on its own images for the verdict. The account has `tagResourceAuthorization` on
+and the role has no `ecs:TagResource`, so the gate never tags a task.
+
 ## Key Files
 
 | File | Purpose |
 |------|---------|
 | `packer.pkr.hcl` | Packer template: build instance, provisioner phases, private image |
-| `packer-build.py` | Entry point: `build` and `cleanup` commands |
+| `packer-build.py` | Entry point: `build`, `gate` and `cleanup` commands |
 | `al2023_ecs/build.py` | Runs Packer, tags the image with what was applied, removes what a build left |
+| `al2023_ecs/gate.py` | The test gate: boots the image in ECS, checks its kernel, records the verdict |
 | `al2023_ecs/image.py` | The base image lookup, the image name and tags |
 | `al2023_ecs/patch.py` | Runs on the build instance: release selection, security upgrade, the checks |
 | `provision.sh` | Runs on the build instance: the phases, and the cleanup before imaging |
-| `.github/workflows/packer.yml` | The build workflow, manual dispatch only |
+| `.github/workflows/packer.yml` | The build and gate workflow, manual dispatch only |
 | `.github/workflows/python-CI.yml` | Lint and unit tests on pull requests |
-| `tests/` | pytest suite: release selection, exclude list, name and tags, leftovers |
+| `tests/` | pytest suite: release selection, exclude list, name and tags, leftovers, the gate |
 
 `al2023_ecs/patch.py` runs on the build instance with its own `python3` (3.9 on AL2023), so it uses only the
 standard library and `dnf`. CI runs its tests on 3.9 too.
@@ -187,12 +283,16 @@ python packer-build.py build
 # The subnet must give the instance a public IP and a route to the internet.
 python packer-build.py build --subnet-id subnet-xxx
 
-# Remove what a build left behind (the workflow's last step does this)
+# Gate the image the build printed (the workflow does this right after the build)
+python packer-build.py gate --image-id ami-xxx --build-id <build id>
+
+# Remove what a build or a gate left behind (the workflow's last step does this)
 python packer-build.py cleanup --build-id <build id>
 python packer-build.py cleanup --build-id <build id> --temporary-network   # for a --subnet-id build
 ```
 
-`build` prints the new image's ID, and logs the package versions before and after.
+`build` prints the new image's ID, and logs the package versions before and after. It doesn't gate the image:
+`gate` does, and the image isn't to be used until its `gate_verdict` is `passed`.
 
 ## Development
 

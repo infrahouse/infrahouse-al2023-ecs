@@ -160,6 +160,22 @@ class BuildLeftovers:
 
     # --- Public methods ---
 
+    def instances(self, include_terminated: bool = False) -> List[str]:
+        """
+        The build's instances.
+
+        :param include_terminated: Also those already terminated, which EC2 still lists for about an hour.
+        :return: Their IDs.
+        """
+        filters = self._filters()
+        if not include_terminated:
+            filters.append({"Name": "instance-state-name", "Values": self._LIVE_STATES})
+        instance_ids = []
+        for page in self._ec2.get_paginator("describe_instances").paginate(Filters=filters):
+            for reservation in page["Reservations"]:
+                instance_ids.extend(instance["InstanceId"] for instance in reservation["Instances"])
+        return instance_ids
+
     def remove(self) -> List[str]:
         """
         Terminate the build's instances, then delete its temporary security groups and key pairs.
@@ -169,7 +185,7 @@ class BuildLeftovers:
             never a warning.
         """
         removed = []
-        instance_ids = self._instances()
+        instance_ids = self.instances()
         if instance_ids:
             LOG.warning("Terminating instances build %s left: %s", self._build_id, ", ".join(instance_ids))
             self._ec2.terminate_instances(InstanceIds=instance_ids)
@@ -202,14 +218,6 @@ class BuildLeftovers:
 
     def _filters(self) -> List[Dict[str, Any]]:
         return [{"Name": f"tag:{BUILD_ID_TAG}", "Values": [self._build_id]}]
-
-    def _instances(self) -> List[str]:
-        filters = self._filters() + [{"Name": "instance-state-name", "Values": self._LIVE_STATES}]
-        instance_ids = []
-        for page in self._ec2.get_paginator("describe_instances").paginate(Filters=filters):
-            for reservation in page["Reservations"]:
-                instance_ids.extend(instance["InstanceId"] for instance in reservation["Instances"])
-        return instance_ids
 
     def _key_pairs(self) -> List[str]:
         return [key["KeyPairId"] for key in self._ec2.describe_key_pairs(Filters=self._filters())["KeyPairs"]]
