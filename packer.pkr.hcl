@@ -129,6 +129,9 @@ build {
   provisioner "shell" {
     inline            = ["sudo systemctl reboot"]
     expect_disconnect = true
+    // Packer would remove its uploaded script after the command, over a connection the reboot has cut, and
+    // fail the build on the timeout. The script is in /tmp, a tmpfs the reboot empties anyway.
+    skip_clean = true
   }
 
   provisioner "shell" {
