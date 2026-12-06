@@ -462,6 +462,17 @@ def test_latest_unreadable_touches_nothing():
     assert aws.is_public("us-east-1", old)
 
 
+def test_public_without_passing_and_nothing_newer_goes_by_age():
+    """An image public without having passed the gate, newer than the newest published one, has no replacement: it
+    goes by its own age, and the role's refusal to unpublish it fails the region instead of hiding it."""
+    aws = FakeAWS()
+    _newest(aws, days=PUBLIC_DAYS + 10)
+    stuck = _image(aws, PUBLIC_DAYS + 1, public=True, verdict="failed")
+    with pytest.raises(RetentionError, match=BUILD_REGION):
+        _retention(aws).run()
+    assert aws.is_public(BUILD_REGION, stuck)
+
+
 def test_unpublish_refused():
     """A public image the role may not unpublish (it isn't tagged passed) fails its region."""
     aws = FakeAWS()
