@@ -92,6 +92,12 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
     :param dry_run: Report and check what would be done; change nothing.
     """
 
+    _VERBS = {
+        "keep": ("kept", "would keep"),
+        "unpublish": ("unpublished", "would unpublish"),
+        "delete": ("deleted", "would delete"),
+    }
+
     def __init__(  # pylint: disable=too-many-arguments
         self,
         *,
@@ -131,45 +137,60 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
         )
 
         failures: List[str] = []
+        done = {"keep": 0, "unpublish": 0, "delete": 0}
         freed = 0
         for image in images:
             if image.image_id in exempt:
                 continue
-            action = self._action(image)
-            if action is None:
+            stage, reason = self._action(image)
+            if stage == "keep":
+                LOG.info("%s: %s %s (%s): %s", self._region, self._verb(stage), image.image_id, image.name, reason)
+                done[stage] += 1
                 continue
-            stage, reason = action
             try:
                 if stage == "unpublish":
                     self._unpublish(image, reason)
                 else:
                     self._delete(image, reason)
+                done[stage] += 1
                 freed += int(image.is_public)
             except (BotoCoreError, ClientError, RetentionError) as error:
                 LOG.error("%s: couldn't %s %s (%s): %s", self._region, stage, image.image_id, image.name, error)
                 failures.append(f"{stage} {image.image_id}: {error}")
+        LOG.info(
+            "%s: %s %d, %s %d, %s %d, %d exempt, %d failed",
+            self._region,
+            self._verb("unpublish"),
+            done["unpublish"],
+            self._verb("delete"),
+            done["delete"],
+            self._verb("keep"),
+            done["keep"],
+            len([image for image in images if image.image_id in exempt]),
+            len(failures),
+        )
         self._report(images, freed)
         if failures:
             raise RetentionError(f"{self._region}: " + "; ".join(failures))
 
     # --- Private methods ---
 
-    def _action(self, image: PipelineImage) -> Optional[Tuple[str, str]]:
+    def _action(self, image: PipelineImage) -> Tuple[str, str]:
+        """
+        What retention does with an image that isn't exempt, and why.
+
+        :return: ``keep``, ``unpublish`` or ``delete``, and the reason, with the image's age and next stage.
+        """
         if image.state == "pending":
             # Being created or copied right now: not retention's to touch.
-            return None
+            return "keep", "being created or copied"
         age = image.age(self._now)
-        days = age.days
-        was_published = image.is_public or (image.is_passed and age >= timedelta(days=PUBLIC_DAYS))
-        if was_published:
-            if age >= timedelta(days=DELETE_DAYS):
-                return "delete", f"published, {days} days old"
-            if image.is_public and age >= timedelta(days=PUBLIC_DAYS):
-                return "unpublish", f"public, {days} days old"
-            return None
+        if image.is_public or (image.is_passed and age >= timedelta(days=PUBLIC_DAYS)):
+            return self._published_action(image, age)
+        why = f"never published ({self._never_published_why(image)}), {age.days} days old"
         if age >= timedelta(days=NEVER_PUBLISHED_DAYS):
-            return "delete", f"never published ({self._never_published_why(image)}), {days} days old"
-        return None
+            return "delete", why
+        return "keep", f"{why}; deleted at {NEVER_PUBLISHED_DAYS} days"
 
     def _check_permitted(self, call: Callable[..., Any], what: str, **kwargs: Any) -> None:
         """
@@ -240,6 +261,17 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
             return "never gated"
         return "passed, but never made public"
 
+    @staticmethod
+    def _published_action(image: PipelineImage, age: timedelta) -> Tuple[str, str]:
+        days = age.days
+        if age >= timedelta(days=DELETE_DAYS):
+            return "delete", f"published, {days} days old"
+        if not image.is_public:
+            return "keep", f"published and now private, {days} days old; deleted at {DELETE_DAYS} days"
+        if age >= timedelta(days=PUBLIC_DAYS):
+            return "unpublish", f"public, {days} days old"
+        return "keep", f"public, {days} days old; private at {PUBLIC_DAYS} days"
+
     def _public_images(self) -> int:
         count = 0
         for page in self._ec2.get_paginator("describe_images").paginate(Owners=["self"], ExecutableUsers=["all"]):
@@ -279,6 +311,13 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
                 after,
                 PUBLIC_IMAGE_QUOTA,
             )
+
+    def _verb(self, stage: str) -> str:
+        """
+        :return: How the log names a stage: what the run did, or what a dry run would do.
+        """
+        done, would = self._VERBS[stage]
+        return would if self._dry_run else done
 
     def _unpublish(self, image: PipelineImage, reason: str) -> None:
         description = f"{image.image_id} ({image.name}): {reason}"
