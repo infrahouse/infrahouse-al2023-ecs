@@ -95,6 +95,9 @@ class FakeAWS:  # pylint: disable=too-many-instance-attributes
         #: Regions where DescribeImages with ExecutableUsers, the listing of the account's public images, fails with
         #: InternalError. Every other DescribeImages there works.
         self.executable_users_fails: Set[str] = set()
+        #: Operations, by ``(region, operation)``, whose dry run succeeds and whose real call then fails with
+        #: InternalError: a failure after retention's checks passed.
+        self.real_call_failures: Set[Tuple[str, str]] = set()
         #: Seconds DescribeImages goes on listing an image as public after it was made private. EC2 did that in run
         #: 50319898437: a count taken 0.2 s after four images were made private still had all four.
         self.public_lag: float = 0.0
@@ -207,6 +210,16 @@ class FakeAWS:  # pylint: disable=too-many-instance-attributes
         if code:
             raise client_error(code, operation)
 
+    def check_real_call_failure(self, region: str, operation: str) -> None:
+        """
+        Raise the failure a test set for the operation's real call, if any. Called after the dry run has answered.
+
+        :param region: The region.
+        :param operation: The client method's name.
+        """
+        if (region, operation) in self.real_call_failures:
+            raise client_error("InternalError", operation)
+
     def record(self, region: str, action: str, subject: str) -> None:
         """
         Note a change.
@@ -280,6 +293,7 @@ class FakeEC2:
             raise client_error("UnauthorizedOperation", "DeleteSnapshot")
         if DryRun:
             raise client_error("DryRunOperation", "DeleteSnapshot")
+        self._aws.check_real_call_failure(self._region, "delete_snapshot")
         for image in self._aws.images[self._region].values():
             for mapping in image["BlockDeviceMappings"]:
                 if mapping["Ebs"]["SnapshotId"] == SnapshotId:
@@ -295,6 +309,7 @@ class FakeEC2:
             raise client_error("UnauthorizedOperation", "DeregisterImage")
         if DryRun:
             raise client_error("DryRunOperation", "DeregisterImage")
+        self._aws.check_real_call_failure(self._region, "deregister_image")
         del self._aws.images[self._region][ImageId]
         self._aws.record(self._region, "deregister", ImageId)
 
