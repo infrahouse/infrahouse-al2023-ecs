@@ -92,6 +92,9 @@ class FakeAWS:  # pylint: disable=too-many-instance-attributes
         self.copy_drops_tags: Set[str] = set()
         #: Snapshots the role may not delete: their DeleteSnapshot is UnauthorizedOperation, dry run or not.
         self.undeletable_snapshots: Set[str] = set()
+        #: Seconds DescribeImages goes on listing an image as public after it was made private. EC2 did that in run
+        #: 50319898437: a count taken 0.2 s after four images were made private still had all four.
+        self.public_lag: float = 0.0
         self._ids = itertools.count(1)
 
     # --- Public methods ---
@@ -332,6 +335,7 @@ class FakeEC2:
         else:
             assert change == "Remove", change
             image["LaunchPermissions"].discard("all")
+            image["_private_at"] = self._aws.clock.now()
             self._aws.record(self._region, "private", ImageId)
 
     # --- Private methods ---
@@ -341,14 +345,22 @@ class FakeEC2:
         if image["State"] == "pending" and ready_at is not None and self._aws.clock.now() >= ready_at:
             image["State"] = "failed" if self._region in self._aws.copy_fails else "available"
 
-    @staticmethod
-    def _as_returned(image: Dict[str, Any]) -> Dict[str, Any]:
+    def _as_returned(self, image: Dict[str, Any]) -> Dict[str, Any]:
         returned = {key: value for key, value in image.items() if not key.startswith("_") and key != "Tags"}
-        returned["Public"] = "all" in image["LaunchPermissions"]
+        returned["Public"] = self._listed_as_public(image)
         del returned["LaunchPermissions"]
         if image["Tags"]:
             returned["Tags"] = [{"Key": key, "Value": value} for key, value in image["Tags"].items()]
         return returned
+
+    def _listed_as_public(self, image: Dict[str, Any]) -> bool:
+        """
+        Whether DescribeImages says the image is public: it is, or it stopped being less than ``public_lag`` ago.
+        """
+        if "all" in image["LaunchPermissions"]:
+            return True
+        private_at = image.get("_private_at")
+        return private_at is not None and self._aws.clock.now() < private_at + self._aws.public_lag
 
     def _matches(self, image: Dict[str, Any], **kwargs) -> bool:  # pylint: disable=too-many-return-statements
         if "ImageIds" in kwargs and image["ImageId"] not in kwargs["ImageIds"]:
@@ -360,7 +372,7 @@ class FakeEC2:
                 return False
         if kwargs.get("ExecutableUsers") is not None:
             assert kwargs["ExecutableUsers"] == ["all"], kwargs["ExecutableUsers"]
-            if "all" not in image["LaunchPermissions"]:
+            if not self._listed_as_public(image):
                 return False
         for image_filter in kwargs.get("Filters", []):
             name, values = image_filter["Name"], image_filter["Values"]
@@ -369,7 +381,7 @@ class FakeEC2:
             elif name.startswith("tag:"):
                 actual = image["Tags"].get(name[4:])
             elif name == "is-public":
-                actual = "true" if "all" in image["LaunchPermissions"] else "false"
+                actual = "true" if self._listed_as_public(image) else "false"
             elif name == "state":
                 actual = image["State"]
             else:
