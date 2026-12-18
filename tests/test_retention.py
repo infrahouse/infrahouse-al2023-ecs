@@ -327,12 +327,16 @@ def test_never_published_deleted_after_their_days(image):
 
 def test_never_published_days_shorter_than_public_days():
     """A private image that passed and is younger than PUBLIC_DAYS can't have been unpublished by retention, so it
-    was never published; one older than that is taken to have been published, and kept until DELETE_DAYS."""
+    was never published, and is deleted; one older than that is taken to have been published, and kept until
+    DELETE_DAYS. NEVER_PUBLISHED_DAYS is shorter than PUBLIC_DAYS, so the first is deleted before it's old enough to
+    pass for the second."""
     assert NEVER_PUBLISHED_DAYS < PUBLIC_DAYS < DELETE_DAYS
     aws = FakeAWS()
     _newest(aws)
+    never_published = _image(aws, PUBLIC_DAYS - 1)
     unpublished = _image(aws, PUBLIC_DAYS + 1)
     _retention(aws).run()
+    assert never_published not in aws.images[BUILD_REGION]
     assert unpublished in aws.images[BUILD_REGION]
 
 
@@ -513,7 +517,7 @@ def test_every_image_is_listed_with_what_happens_to_it(caplog):
     newest = _newest(aws)
     young_public = _image(aws, PUBLIC_DAYS - 3, public=True)
     unpublished = _image(aws, PUBLIC_DAYS + 3)
-    failed = _image(aws, 2, verdict="failed")
+    failed = _image(aws, NEVER_PUBLISHED_DAYS - 1, verdict="failed")
     pending = _image(aws, 1, state="pending")
     with caplog.at_level(logging.INFO):
         _retention(aws, dry_run=True).run()
@@ -535,7 +539,7 @@ def test_real_run_summary(caplog):
     _newest(aws, days=LONG_AGO)
     _image(aws, PUBLIC_DAYS + 1, public=True)
     _image(aws, DELETE_DAYS + 1)
-    _image(aws, 1, verdict="failed")
+    _image(aws, NEVER_PUBLISHED_DAYS - 1, verdict="failed")
     with caplog.at_level(logging.INFO):
         _retention(aws).run()
     assert _messages(caplog, BUILD_REGION, "unpublished 1, deleted 1, kept 1, 1 exempt, 0 failed")
