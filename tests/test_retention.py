@@ -154,14 +154,21 @@ def test_each_image_counts_from_its_own_replacement(caplog):
 
 @pytest.mark.parametrize(
     "newer",
-    [{"verdict": "failed"}, {"verdict": "pending"}, {"verdict": None}, {"verdict": "passed"}],
-    ids=["gate failed", "gate pending", "never gated", "passed, never public"],
+    [
+        {"verdict": "failed"},
+        {"verdict": "pending"},
+        {"verdict": None},
+        {"verdict": "passed"},
+        {"verdict": "failed", "public": True},
+    ],
+    ids=["gate failed", "gate pending", "never gated", "passed, but private", "public, but gate failed"],
 )
 def test_only_a_published_image_replaces(newer):
-    """A newer image that was never published replaces nothing: the time counts from the next published one."""
+    """A newer image that isn't published (public and passed) replaces nothing: the time counts from the next
+    published one. The newer image here is older than PUBLIC_DAYS, so the old one's time would be up if it counted."""
     aws = FakeAWS()
     _newest(aws, days=1)
-    _image(aws, NEVER_PUBLISHED_DAYS - 1, **newer)
+    _image(aws, PUBLIC_DAYS + 1, **newer)
     old = _image(aws, PUBLIC_DAYS + 30, public=True)
     _retention(aws).run()
     assert aws.is_public(BUILD_REGION, old)
@@ -265,9 +272,10 @@ def test_newest_published_is_exempt_when_newer_builds_failed():
 
 
 def test_latest_is_exempt():
-    """The image "latest" names is kept at any age, even when a newer one is published."""
+    """The image "latest" names is kept, public, at any age, even when a newer one was published more than
+    PUBLIC_DAYS ago: without the exemption it would be unpublished and, at this age, deleted."""
     aws = FakeAWS()
-    _newest(aws, latest=False)
+    _newest(aws, latest=False, days=LONG_AGO)
     advertised = _image(aws, DELETE_DAYS + 10, public=True)
     aws.parameters[BUILD_REGION][LATEST] = advertised
     _retention(aws).run()
