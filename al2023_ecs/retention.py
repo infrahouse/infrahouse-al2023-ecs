@@ -66,9 +66,9 @@ LOG = logging.getLogger(__name__)
 #
 #     public images of ours <= PUBLIC_DAYS x 0.7 + 1 (the newest, exempt) = 7 x 0.7 + 1 = 5.9
 #
-# so at most 6, and 6 + 12 = 18 of 20, two slots spare. At 14 days it was 14 x 0.7 + 1 = 10.8: us-east-1 filled
-# up on 2026-12-18 and the publish of run 50266594098 was refused. Size it from published images, never from runs:
-# the schedule runs every 6 hours and mostly builds nothing.
+# so at most 6, and 6 + 12 = 18 of 20, two slots spare. At 14 days it was 14 x 0.7 + 1 = 10.8: us-east-1 was full
+# on 2026-12-17, with 8 of ours, and every publish from then on was refused (run 50266594098 is one). Size it from
+# published images, never from runs: the schedule runs every 6 hours and mostly builds nothing.
 
 #: Days a published image stays public after a newer one was published in its region: how long an image ID in
 #: someone's launch template keeps launching after it's replaced, and what bounds this pipeline's share of the

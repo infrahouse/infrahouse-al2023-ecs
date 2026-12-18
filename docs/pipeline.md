@@ -289,8 +289,8 @@ it. The windows are sized from that quota:
   published from 2026-12-06 to 2026-12-17, about 0.7 a day.
 * 7 days public after the replacement: each public image of ours but the newest is matched to the one that
   replaced it, a different one for each, published in the last 7 days. So 7 x 0.7 + 1 (the newest, exempt) = 5.9,
-  at most 6 of ours, and 18 of 20 in all. The first value, 14 days, gave 14 x 0.7 + 1 = 10.8: us-east-1 filled up
-  on 2026-12-18 and that day's publish was refused.
+  at most 6 of ours, and 18 of 20 in all. The first value, 14 days, gave 14 x 0.7 + 1 = 10.8: us-east-1 was full
+  on 2026-12-17, with 8 of ours, and every publish from then on was refused (run 50266594098 is one).
 * 3 days for images never published: time to look into a failed gate or publish, and shorter than the 7, as the
   rule above needs, with days to spare for the 6-hourly runs. 90 days to deregister: ubuntu-pro's rollback depth,
   at the cost of snapshot storage.
