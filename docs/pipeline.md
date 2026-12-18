@@ -280,7 +280,8 @@ it's deregistered. Only this account's images, tagged `created_by = infrahouse-a
 the others still run; the run then ends red, after building and publishing.
 
 Each region reports its public images, every pipeline's, against the "Public AMIs" quota, and warns within two of
-it. The windows are sized from that quota:
+it. It counts them before it changes anything and subtracts what it made private: EC2 goes on listing an image as
+public for a moment after. The windows are sized from that quota:
 
 * The quota is 20 public images per region in the four regions (Service Quotas `L-0E3CBAB9`, December 2026), shared
   with the account's other public images, ubuntu-pro's among them: 11 or 12 per region on 2026-12-18.

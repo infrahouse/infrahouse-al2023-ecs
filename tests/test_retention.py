@@ -23,6 +23,7 @@ from al2023_ecs.retention import (
     NEVER_PUBLISHED_DAYS,
     PUBLIC_DAYS,
     PUBLIC_IMAGE_QUOTA,
+    QUOTA_HEADROOM,
     Retention,
     RetentionError,
 )
@@ -594,6 +595,24 @@ def test_quota_report_dry_run(caplog):
     (report,) = _messages(caplog, BUILD_REGION, "public images")
     assert "2 public images" in report
     assert "would leave 1" in report
+
+
+def test_quota_report_doesnt_count_what_the_run_made_private(caplog):
+    """EC2 goes on listing an image as public for a moment after it's made private (run 50319898437). The report
+    still gives the count the run left, and doesn't warn about a quota the run has just made room in."""
+    aws = FakeAWS()
+    aws.public_lag = 60
+    _newest(aws, days=LONG_AGO)
+    _image(aws, PUBLIC_DAYS + 1, public=True)
+    # With our two, the region is within QUOTA_HEADROOM of the quota before the run, and one clear of it after.
+    for index in range(PUBLIC_IMAGE_QUOTA - QUOTA_HEADROOM - 2):
+        _image(aws, 1, name=f"infrahouse-ubuntu-pro-noble-1796568{index:03d}", tags={"created_by": "x"}, public=True)
+    with caplog.at_level(logging.INFO):
+        _retention(aws).run()
+    (report,) = _messages(caplog, BUILD_REGION, "public images")
+    assert f"{PUBLIC_IMAGE_QUOTA - QUOTA_HEADROOM - 1} public images" in report
+    assert "1 of them this pipeline's" in report
+    assert not [record for record in caplog.records if record.levelno == logging.WARNING]
 
 
 def test_quota_report_warns_near_the_quota(caplog):
