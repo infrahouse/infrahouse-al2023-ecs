@@ -92,6 +92,15 @@ class FakeAWS:  # pylint: disable=too-many-instance-attributes
         self.copy_drops_tags: Set[str] = set()
         #: Snapshots the role may not delete: their DeleteSnapshot is UnauthorizedOperation, dry run or not.
         self.undeletable_snapshots: Set[str] = set()
+        #: Regions where DescribeImages with ExecutableUsers, the listing of the account's public images, fails with
+        #: InternalError. Every other DescribeImages there works.
+        self.executable_users_fails: Set[str] = set()
+        #: Operations, by ``(region, operation)``, whose dry run succeeds and whose real call then fails with
+        #: InternalError: a failure after retention's checks passed.
+        self.real_call_failures: Set[Tuple[str, str]] = set()
+        #: Seconds DescribeImages goes on listing an image as public after it was made private. EC2 did that in run
+        #: 50319898437: a count taken 0.2 s after four images were made private still had all four.
+        self.public_lag: float = 0.0
         self._ids = itertools.count(1)
 
     # --- Public methods ---
@@ -201,6 +210,16 @@ class FakeAWS:  # pylint: disable=too-many-instance-attributes
         if code:
             raise client_error(code, operation)
 
+    def check_real_call_failure(self, region: str, operation: str) -> None:
+        """
+        Raise the failure a test set for the operation's real call, if any. Called after the dry run has answered.
+
+        :param region: The region.
+        :param operation: The client method's name.
+        """
+        if (region, operation) in self.real_call_failures:
+            raise client_error("InternalError", operation)
+
     def record(self, region: str, action: str, subject: str) -> None:
         """
         Note a change.
@@ -274,6 +293,7 @@ class FakeEC2:
             raise client_error("UnauthorizedOperation", "DeleteSnapshot")
         if DryRun:
             raise client_error("DryRunOperation", "DeleteSnapshot")
+        self._aws.check_real_call_failure(self._region, "delete_snapshot")
         for image in self._aws.images[self._region].values():
             for mapping in image["BlockDeviceMappings"]:
                 if mapping["Ebs"]["SnapshotId"] == SnapshotId:
@@ -289,12 +309,15 @@ class FakeEC2:
             raise client_error("UnauthorizedOperation", "DeregisterImage")
         if DryRun:
             raise client_error("DryRunOperation", "DeregisterImage")
+        self._aws.check_real_call_failure(self._region, "deregister_image")
         del self._aws.images[self._region][ImageId]
         self._aws.record(self._region, "deregister", ImageId)
 
     def describe_images(self, **kwargs) -> Dict[str, List[Dict[str, Any]]]:
         """DescribeImages with ImageIds, Owners, ExecutableUsers and the filters the pipeline uses."""
         self._aws.check_failure(self._region, "describe_images")
+        if kwargs.get("ExecutableUsers") is not None and self._region in self._aws.executable_users_fails:
+            raise client_error("InternalError", "DescribeImages")
         images = []
         for image in self._aws.images[self._region].values():
             self._advance_copy(image)
@@ -332,6 +355,7 @@ class FakeEC2:
         else:
             assert change == "Remove", change
             image["LaunchPermissions"].discard("all")
+            image["_private_at"] = self._aws.clock.now()
             self._aws.record(self._region, "private", ImageId)
 
     # --- Private methods ---
@@ -341,14 +365,22 @@ class FakeEC2:
         if image["State"] == "pending" and ready_at is not None and self._aws.clock.now() >= ready_at:
             image["State"] = "failed" if self._region in self._aws.copy_fails else "available"
 
-    @staticmethod
-    def _as_returned(image: Dict[str, Any]) -> Dict[str, Any]:
+    def _as_returned(self, image: Dict[str, Any]) -> Dict[str, Any]:
         returned = {key: value for key, value in image.items() if not key.startswith("_") and key != "Tags"}
-        returned["Public"] = "all" in image["LaunchPermissions"]
+        returned["Public"] = self._listed_as_public(image)
         del returned["LaunchPermissions"]
         if image["Tags"]:
             returned["Tags"] = [{"Key": key, "Value": value} for key, value in image["Tags"].items()]
         return returned
+
+    def _listed_as_public(self, image: Dict[str, Any]) -> bool:
+        """
+        Whether DescribeImages says the image is public: it is, or it stopped being less than ``public_lag`` ago.
+        """
+        if "all" in image["LaunchPermissions"]:
+            return True
+        private_at = image.get("_private_at")
+        return private_at is not None and self._aws.clock.now() < private_at + self._aws.public_lag
 
     def _matches(self, image: Dict[str, Any], **kwargs) -> bool:  # pylint: disable=too-many-return-statements
         if "ImageIds" in kwargs and image["ImageId"] not in kwargs["ImageIds"]:
@@ -360,7 +392,7 @@ class FakeEC2:
                 return False
         if kwargs.get("ExecutableUsers") is not None:
             assert kwargs["ExecutableUsers"] == ["all"], kwargs["ExecutableUsers"]
-            if "all" not in image["LaunchPermissions"]:
+            if not self._listed_as_public(image):
                 return False
         for image_filter in kwargs.get("Filters", []):
             name, values = image_filter["Name"], image_filter["Values"]
@@ -369,7 +401,7 @@ class FakeEC2:
             elif name.startswith("tag:"):
                 actual = image["Tags"].get(name[4:])
             elif name == "is-public":
-                actual = "true" if "all" in image["LaunchPermissions"] else "false"
+                actual = "true" if self._listed_as_public(image) else "false"
             elif name == "state":
                 actual = image["State"]
             else:
