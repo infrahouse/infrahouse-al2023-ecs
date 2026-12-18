@@ -92,6 +92,9 @@ class FakeAWS:  # pylint: disable=too-many-instance-attributes
         self.copy_drops_tags: Set[str] = set()
         #: Snapshots the role may not delete: their DeleteSnapshot is UnauthorizedOperation, dry run or not.
         self.undeletable_snapshots: Set[str] = set()
+        #: Regions where DescribeImages with ExecutableUsers, the listing of the account's public images, fails with
+        #: InternalError. Every other DescribeImages there works.
+        self.executable_users_fails: Set[str] = set()
         #: Seconds DescribeImages goes on listing an image as public after it was made private. EC2 did that in run
         #: 50319898437: a count taken 0.2 s after four images were made private still had all four.
         self.public_lag: float = 0.0
@@ -298,6 +301,8 @@ class FakeEC2:
     def describe_images(self, **kwargs) -> Dict[str, List[Dict[str, Any]]]:
         """DescribeImages with ImageIds, Owners, ExecutableUsers and the filters the pipeline uses."""
         self._aws.check_failure(self._region, "describe_images")
+        if kwargs.get("ExecutableUsers") is not None and self._region in self._aws.executable_users_fails:
+            raise client_error("InternalError", "DescribeImages")
         images = []
         for image in self._aws.images[self._region].values():
             self._advance_copy(image)

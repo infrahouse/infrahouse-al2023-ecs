@@ -463,6 +463,32 @@ def test_region_that_fails_doesnt_stop_the_others():
     assert old["us-east-2"] in aws.images["us-east-2"]
 
 
+def test_public_count_unreadable_touches_nothing() -> None:
+    """When a region's public images can't be counted, though its images were read, nothing there is touched: the
+    count is read before anything changes. The other regions are still pruned, and the error names the region."""
+    aws = FakeAWS()
+    due = {}
+    for region in ALL_REGIONS:
+        _newest(aws, region, days=LONG_AGO)
+        due[region] = (
+            _image(aws, PUBLIC_DAYS + 1, region=region, public=True),
+            _image(aws, DELETE_DAYS + 1, region=region),
+        )
+    aws.executable_users_fails.add("us-east-2")
+    with pytest.raises(RetentionError) as error:
+        _retention(aws).run()
+    assert "us-east-2" in str(error.value)
+    assert not [event for event in aws.events if event[0] == "us-east-2"]
+    to_unpublish, to_delete = due["us-east-2"]
+    assert aws.is_public("us-east-2", to_unpublish)
+    assert to_delete in aws.images["us-east-2"]
+    for region in ("us-west-1", "us-east-1", "us-west-2"):
+        assert region not in str(error.value)
+        to_unpublish, to_delete = due[region]
+        assert not aws.is_public(region, to_unpublish)
+        assert to_delete not in aws.images[region]
+
+
 def test_latest_unreadable_touches_nothing():
     """When a region's "latest" can't be read, what it advertises is unknown: nothing there is touched."""
     aws = FakeAWS()
