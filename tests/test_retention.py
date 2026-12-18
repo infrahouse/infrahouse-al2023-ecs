@@ -620,14 +620,17 @@ def test_quota_report(caplog):
 
 
 def test_quota_report_dry_run(caplog):
-    """The dry run reports the count it would leave, not the count now as if retention had run."""
+    """The dry run reports the count it would leave, not the count now as if retention had run. An image it would
+    unpublish, or delete while it's public, frees a slot; a private image it would delete frees none."""
     aws = FakeAWS()
     _newest(aws, days=LONG_AGO)
     _image(aws, PUBLIC_DAYS + 1, public=True)
+    _image(aws, DELETE_DAYS + 1, public=True)
+    _image(aws, DELETE_DAYS + 2)
     with caplog.at_level(logging.INFO):
         _retention(aws, dry_run=True).run()
     (report,) = _messages(caplog, BUILD_REGION, "public images")
-    assert "2 public images" in report
+    assert "3 public images" in report
     assert "would leave 1" in report
 
 
@@ -647,6 +650,31 @@ def test_quota_report_doesnt_count_what_the_run_made_private(caplog: pytest.LogC
     assert f"{PUBLIC_IMAGE_QUOTA - QUOTA_HEADROOM - 1} public images" in report
     assert "1 of them this pipeline's" in report
     assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize("operation", ["deregister_image", "delete_snapshot"])
+def test_quota_report_counts_a_slot_freed_before_a_failed_deletion(
+    caplog: pytest.LogCaptureFixture, operation: str
+) -> None:
+    """A public image due for deletion is made private first. If its deregistration or a snapshot's deletion then
+    fails, it no longer counts against the quota all the same: the report says so and doesn't warn. The region
+    still fails, and says which image."""
+    aws = FakeAWS()
+    _newest(aws, days=LONG_AGO)
+    old = _image(aws, DELETE_DAYS + 1, public=True)
+    # With our two, the region is within QUOTA_HEADROOM of the quota before the run, and one clear of it after.
+    for index in range(PUBLIC_IMAGE_QUOTA - QUOTA_HEADROOM - 2):
+        _image(aws, 1, name=f"infrahouse-ubuntu-pro-noble-1796568{index:03d}", tags={"created_by": "x"}, public=True)
+    aws.real_call_failures.add((BUILD_REGION, operation))
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(RetentionError, match=BUILD_REGION):
+            _retention(aws).run()
+    assert (BUILD_REGION, "private", old) in aws.events
+    (report,) = _messages(caplog, BUILD_REGION, "public images")
+    assert f"{PUBLIC_IMAGE_QUOTA - QUOTA_HEADROOM - 1} public images" in report
+    assert "1 of them this pipeline's" in report
+    assert not [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert _messages(caplog, BUILD_REGION, "couldn't delete", old)
 
 
 def test_quota_report_warns_near_the_quota(caplog):

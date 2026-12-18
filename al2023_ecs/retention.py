@@ -131,6 +131,8 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
         self._architecture = architecture
         self._now = now
         self._dry_run = dry_run
+        #: The images this run made private, or would in a dry run: the public-image slots it freed.
+        self._made_private: Set[str] = set()
 
     # --- Public methods ---
 
@@ -160,7 +162,7 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
 
         failures: List[str] = []
         done = {"keep": 0, "unpublish": 0, "delete": 0}
-        freed = 0
+        self._made_private = set()
         for image in images:
             if image.image_id in exempt:
                 continue
@@ -175,7 +177,6 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
                 else:
                     self._delete(image, reason)
                 done[stage] += 1
-                freed += int(image.is_public)
             except (BotoCoreError, ClientError, RetentionError) as error:
                 LOG.error("%s: couldn't %s %s (%s): %s", self._region, stage, image.image_id, image.name, error)
                 failures.append(f"{stage} {image.image_id}: {error}")
@@ -191,7 +192,7 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
             len([image for image in images if image.image_id in exempt]),
             len(failures),
         )
-        self._report(images, public, freed)
+        self._report(images, public, len(self._made_private))
         if failures:
             raise RetentionError(f"{self._region}: " + "; ".join(failures))
 
@@ -252,6 +253,8 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
             )
         description = f"{image.image_id} ({image.name}), snapshots {', '.join(snapshots) or 'none'}: {reason}"
         if self._dry_run:
+            if image.is_public:
+                self._made_private.add(image.image_id)
             LOG.info("%s: would delete %s", self._region, description)
             return
         if image.is_public:
@@ -259,6 +262,8 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
             self._ec2.modify_image_attribute(
                 ImageId=image.image_id, LaunchPermission={"Remove": [{"Group": PUBLIC_GROUP}]}
             )
+            # Its slot is free from here, even if deregistering or deleting a snapshot fails next.
+            self._made_private.add(image.image_id)
         self._ec2.deregister_image(ImageId=image.image_id)
         for snapshot_id in snapshots:
             self._ec2.delete_snapshot(SnapshotId=snapshot_id)
@@ -341,12 +346,12 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
         Report the region's public images, every pipeline's: the quota counts them all.
 
         What the run leaves is what there was before it, less what it freed. Counting again after the run would
-        still find the images it has just made private. An image whose deletion failed counts as still public,
-        even if it was made private before the failure: the report errs towards the warning.
+        still find the images it has just made private. An image made private is freed even when deregistering it
+        or deleting a snapshot fails afterwards: it no longer counts against the quota.
 
         :param images: This pipeline's images, as read before the run changed anything.
         :param public: The account's public images in the region, counted before the run changed anything.
-        :param freed: How many of them the run made private or deleted, or would in a dry run.
+        :param freed: How many of them the run made private, or would in a dry run.
         """
         ours = sum(1 for image in images if image.is_public)
         after = public - freed
@@ -393,9 +398,11 @@ class RegionRetention:  # pylint: disable=too-many-instance-attributes
                 ImageId=image.image_id,
                 LaunchPermission=permission,
             )
+            self._made_private.add(image.image_id)
             LOG.info("%s: would unpublish %s", self._region, description)
             return
         self._ec2.modify_image_attribute(ImageId=image.image_id, LaunchPermission=permission)
+        self._made_private.add(image.image_id)
         LOG.info("%s: unpublished %s", self._region, description)
 
 
