@@ -605,7 +605,7 @@ def test_quota_report_dry_run(caplog):
     assert "would leave 1" in report
 
 
-def test_quota_report_doesnt_count_what_the_run_made_private(caplog):
+def test_quota_report_doesnt_count_what_the_run_made_private(caplog: pytest.LogCaptureFixture) -> None:
     """EC2 goes on listing an image as public for a moment after it's made private (run 50319898437). The report
     still gives the count the run left, and doesn't warn about a quota the run has just made room in."""
     aws = FakeAWS()
