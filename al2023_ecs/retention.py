@@ -49,38 +49,41 @@ from al2023_ecs.publish import PUBLIC_GROUP, LatestImage, PublishRegions
 
 LOG = logging.getLogger(__name__)
 
-# How the three windows are sized (IH-210 slice 5b; README.md has the same):
+# How the three windows are sized (IH-210 slice 5b, shortened on 2026-12-18; docs/pipeline.md has the same):
 #
-# The "Public AMIs" quota is 20 in each of the four regions (Service Quotas, L-0E3CBAB9, December 2026), and
-# ubuntu-pro's images share it. ubuntu-pro published 9 images in the 30 days to 2026-12-06 and keeps each public
-# for 30 days: 9 or 10 of the 20 slots, depending on the region.
+# The "Public AMIs" quota is 20 in each of the four regions (Service Quotas, L-0E3CBAB9, December 2026), shared
+# with the account's other public images, ubuntu-pro's among them. On 2026-12-18 those took 11 or 12 of the 20
+# slots, depending on the region.
 #
 # This pipeline builds when AWS's recommended ECS image or the newest AL2023 release changes. In the 90 days to
 # 2026-12-06, AWS's recommended image changed 17 times and AL2023 shipped 23 releases: at most 40 builds, 0.44 a
-# day; the busiest 60 days had 28, 0.47 a day. Each build that passes the gate is one public image per region.
+# day; the busiest 60 days had 28, 0.47 a day. The pipeline's first weeks ran faster: 8 images published from
+# 2026-12-06 to 2026-12-17, about 0.7 a day. Each build that passes the gate is one public image per region.
 #
 # An image of ours is public while it's the newest published one, and until PUBLIC_DAYS after the next one was
 # published. Each public image other than the newest is matched to the image that replaced it, a different one for
 # each, published in the last PUBLIC_DAYS:
 #
-#     public images of ours <= PUBLIC_DAYS x 0.47 + 1 (the newest, exempt) = 14 x 0.47 + 1 = 7.6
+#     public images of ours <= PUBLIC_DAYS x 0.7 + 1 (the newest, exempt) = 7 x 0.7 + 1 = 5.9
 #
-# so at most 8, and 8 + 10 = 18 of 20, two slots spare. Size it from published images, never from runs: the
-# schedule runs every 6 hours and mostly builds nothing.
+# so at most 6, and 6 + 12 = 18 of 20, two slots spare. At 14 days it was 14 x 0.7 + 1 = 10.8: us-east-1 filled
+# up on 2026-12-18 and the publish of run 50266594098 was refused. Size it from published images, never from runs:
+# the schedule runs every 6 hours and mostly builds nothing.
 
 #: Days a published image stays public after a newer one was published in its region: how long an image ID in
 #: someone's launch template keeps launching after it's replaced, and what bounds this pipeline's share of the
 #: "Public AMIs" quota.
-PUBLIC_DAYS = 14
+PUBLIC_DAYS = 7
 
 #: Age at which a published image that's no longer public is deregistered and its snapshots deleted. Until then,
 #: it's private and this account can still launch it: rollback that costs only snapshot storage. ubuntu-pro's
 #: value.
 DELETE_DAYS = 90
 
-#: Days before an image that was never published is deregistered with its snapshots: a week to look into a failed
-#: gate or a failed publish. Shorter than PUBLIC_DAYS; see the module's docstring.
-NEVER_PUBLISHED_DAYS = 7
+#: Days before an image that was never published is deregistered with its snapshots: three days to look into a
+#: failed gate or a failed publish. Shorter than PUBLIC_DAYS, with days to spare for the 6-hourly runs to delete
+#: it before it's PUBLIC_DAYS old and passes for one retention unpublished; see the module's docstring.
+NEVER_PUBLISHED_DAYS = 3
 
 #: The "Public AMIs" quota the windows above were sized against, in each region. The build role can't read
 #: Service Quotas; the report compares with this number.

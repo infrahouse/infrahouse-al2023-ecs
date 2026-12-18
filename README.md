@@ -78,10 +78,10 @@ the account that builds the image. Look the image up by owner and name instead, 
 
 ## Good to Know
 
-* **Apply within 14 days of a new image.** An image stays public while it's the newest one, and for 14 days after
+* **Apply within 7 days of a new image.** An image stays public while it's the newest one, and for 7 days after
   a newer one comes out. After that, other accounts can't launch new instances from it. Instances that are already
   running keep running, but an Auto Scaling group whose launch template still names the image can't launch new
-  ones. So don't pin an image ID: look it up at plan time, as shown above, and apply at least every two weeks. If
+  ones. So don't pin an image ID: look it up at plan time, as shown above, and apply at least once a week. If
   you need to keep one image for longer, copy it into your own account with `aws ec2 copy-image`.
 * **How often a new image comes out:** whenever AWS updates its ECS-optimized image or Amazon Linux ships a release.
   In the 90 days to December 2026, that would have been up to about three times a week. A run checks every 6 hours.

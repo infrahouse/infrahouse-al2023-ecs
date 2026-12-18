@@ -29,7 +29,7 @@ copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, a
   us-west-2, with its ID in each region's `/infrahouse/al2023-ecs/latest/x86_64`
 * Builds only when upstream moved: AWS's recommended ECS image, or a newer AL2023 release
 * Retires images by age, never by count, and never the newest published one or the one "latest" names. A
-  replaced image stays public for 14 days after it's replaced
+  replaced image stays public for 7 days after it's replaced
 * Leaves no instance, key pair, security group, container instance or task behind, whether the build and the
   gate succeed, fail or are cancelled
 * GitHub Actions workflow every 6 hours; by hand it can force a build, dry-run retention, or gate a given image
@@ -236,7 +236,7 @@ region's image goes public last, a run that fails anywhere before leaves nothing
 region: change detection sees no new published image, and the next run builds and publishes again. The regions
 published before the failure keep the new image, public and in "latest"; the others keep their previous one. If
 the very last step, the build region's "latest", fails, the build region's image is made private again, for the
-same reason. A copy a failed run left private is deleted by retention after a week.
+same reason. A copy a failed run left private is deleted by retention after 3 days.
 
 The first real publish (run 47689708223, 2026-12-06) measured the copies of the 30 GiB image from us-west-1:
 
@@ -259,18 +259,18 @@ count, in each of the four regions on its own:
 
 | Image | Public until | Deregistered, with its snapshots, at |
 |-------|--------------|--------------------------------------|
-| Published (public and passed) | 14 days after it's replaced | 90 days old, once it's private |
-| Never published: gate failed, `pending` or never run; a copy a failed run left private | Never public | 7 days old |
+| Published (public and passed) | 7 days after it's replaced | 90 days old, once it's private |
+| Never published: gate failed, `pending` or never run; a copy a failed run left private | Never public | 3 days old |
 
-An image is replaced when the next newer image is published in its region. The 14 days count from when that image
+An image is replaced when the next newer image is published in its region. The 7 days count from when that image
 was created; for a copy, that's when it was copied, a minute or so before it was made public. They don't count from
-the image's own age: an image that was the newest for a month still stays public for 14 days after a new one comes
+the image's own age: an image that was the newest for a month still stays public for 7 days after a new one comes
 out, so a launch template that names it keeps launching until its owner applies again. Only a published image
 replaces another; a newer one that failed the gate, or a copy a failed run left private, doesn't.
 
 In each region, the newest published image and the one "latest" names are kept, public, at any age. A private
-image that passed and is younger than 14 days was never published (only retention makes a published image
-private, and only 14 days after a newer image was created, so when it's older than that); one older than that was,
+image that passed and is younger than 7 days was never published (only retention makes a published image
+private, and only 7 days after a newer image was created, so when it's older than that); one older than that was,
 and is kept until 90 days for rollback.
 
 Before deregistering an image, retention checks with a dry run that every snapshot can be deleted, and leaves the
@@ -283,14 +283,17 @@ Each region reports its public images, every pipeline's, against the "Public AMI
 it. The windows are sized from that quota:
 
 * The quota is 20 public images per region in the four regions (Service Quotas `L-0E3CBAB9`, December 2026), shared
-  with ubuntu-pro, which uses 9 or 10 (9 published in the 30 days to 2026-12-06, public for 30 days).
+  with the account's other public images, ubuntu-pro's among them: 11 or 12 per region on 2026-12-18.
 * In the 90 days to 2026-12-06, AWS's recommended ECS image changed 17 times and AL2023 shipped 23 releases: at most
-  40 builds, 0.44 a day; 0.47 a day in the busiest 60 days.
-* 14 days public after the replacement: each public image of ours but the newest is matched to the one that
-  replaced it, a different one for each, published in the last 14 days. So 14 x 0.47 + 1 (the newest, exempt) =
-  7.6, at most 8 of ours, and 18 of 20 in all.
-* 7 days for images never published: a week to look into a failed gate or publish, and shorter than the 14, as
-  the rule above needs. 90 days to deregister: ubuntu-pro's rollback depth, at the cost of snapshot storage.
+  40 builds, 0.44 a day; 0.47 a day in the busiest 60 days. The pipeline's first weeks ran faster: 8 images
+  published from 2026-12-06 to 2026-12-17, about 0.7 a day.
+* 7 days public after the replacement: each public image of ours but the newest is matched to the one that
+  replaced it, a different one for each, published in the last 7 days. So 7 x 0.7 + 1 (the newest, exempt) = 5.9,
+  at most 6 of ours, and 18 of 20 in all. The first value, 14 days, gave 14 x 0.7 + 1 = 10.8: us-east-1 filled up
+  on 2026-12-18 and that day's publish was refused.
+* 3 days for images never published: time to look into a failed gate or publish, and shorter than the 7, as the
+  rule above needs, with days to spare for the 6-hourly runs. 90 days to deregister: ubuntu-pro's rollback depth,
+  at the cost of snapshot storage.
 
 Each region logs every image that isn't exempt with what happens to it (kept, unpublished or deleted) and when its
 next stage comes, then a summary line. A dry run (`retention_dry_run`, or `--dry-run`) logs the same as "would
