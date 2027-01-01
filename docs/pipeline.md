@@ -342,6 +342,18 @@ gh workflow run packer.yml -f retention_dry_run=true     # only say what retenti
 gh workflow run packer.yml -f image_id=ami-xxx           # gate an image by hand; nothing is published
 ```
 
+### What the job's log shows
+
+The job's log is public, like the repository. Each step sends the output of `packer-build.py`, Packer's and its errors
+included, through `al2023_ecs/redact.py`, which replaces AWS identifiers: resource and session IDs (`i-***`), ARNs and
+account IDs. The rest of each line stays, and the step still fails when the command does. An image's ID passes from step
+to step in a file, as the log shows each step's environment.
+
+To get from a run to its resources, in the account: everything a run launches, and the image it builds, is tagged
+`build_id = <run ID>-<attempt>`, and CloudTrail has its calls under the session names `packer-retention`,
+`packer-build`, `packer-gate`, `packer-publish` and `packer-build-cleanup`. Put identifiers and unfiltered logs in
+Linear, not in a pull request. Commands run by hand aren't filtered.
+
 ## Image Tags
 
 The image and its snapshot carry:
@@ -447,22 +459,26 @@ public.
 | `al2023_ecs/image.py` | The base image lookup, the image name and tags |
 | `al2023_ecs/patch.py` | Runs on the build instance: release selection, security upgrade, the checks |
 | `al2023_ecs/publish.py` | Copies, makes public and advertises an image that passed the gate |
+| `al2023_ecs/redact.py` | Keeps AWS identifiers out of the workflow's public log |
 | `al2023_ecs/release.py` | The newest AL2023 release, read on the runner from the repositories' metadata |
 | `al2023_ecs/retention.py` | Age-based retention in the four regions |
 | `provision.sh` | Runs on the build instance: the phases, and the cleanup before imaging |
 | `.github/workflows/packer.yml` | The workflow: every 6 hours, and by hand |
 | `.github/workflows/python-CI.yml` | Lint and unit tests on pull requests |
-| `tests/` | pytest suite: the build, the gate, change detection, publishing and retention |
+| `tests/` | pytest suite: the build, the gate, change detection, publishing, retention, the cleanup, the log |
 
 `al2023_ecs/patch.py` runs on the build instance with its own `python3` (3.9 on AL2023), so it uses only the
 standard library and `dnf`. CI runs its tests on 3.9 too.
 
 ## Manual Build
 
-Requires Packer, session-manager-plugin, Python 3 with `requirements.txt`, and AWS credentials. Not image-builder's:
-there, only the workflow can make an image (see [AWS Integration](#aws-integration)). Use another account, such as the
-CI/CD account, with a network and an instance profile given by hand. The gate also needs its resources and the
-parameter that names them, which the CI/CD account still has.
+A build by hand is a trial: a private image, to try a change to the template or to what runs on the build instance,
+and to be deleted afterwards. It can't run in image-builder, where only the workflow can make an image (see
+[AWS Integration](#aws-integration)). It runs in another account, such as the CI/CD account, with a network and an
+instance profile given by hand.
+
+Requires Packer, session-manager-plugin, Python 3 with `requirements.txt`, and AWS credentials. The gate also needs its
+resources and the parameter that names them, which the CI/CD account still has.
 
 ```bash
 packer init .
@@ -470,27 +486,44 @@ packer init .
 # Packer creates a temporary key pair, and a security group without an inbound rule. The subnet must give the
 # instance a public IP and a route to the internet. The profile's role must let the instance's SSM agent register
 # with Session Manager.
-python packer-build.py build --subnet-id subnet-xxx --iam-instance-profile <name>
+python packer-build.py build --subnet-id subnet-xxx --iam-instance-profile <name> --build-id <build id>
 
-# What the workflow runs: the network and the profile from /infrahouse/al2023-ecs/args
-python packer-build.py build
-
-# Gate the image the build printed (the workflow does this right after the build)
+# Gate the image the build printed
 python packer-build.py gate --image-id ami-xxx --build-id <build id>
 
-# What the workflow does around the build: retention (dry run first), change detection, publishing
-python packer-build.py retention --dry-run
-python packer-build.py detect
-python packer-build.py publish --image-id ami-xxx --build-id <build id>
-
-# Remove what a build or a gate left behind (the workflow's last step does this)
-python packer-build.py cleanup --build-id <build id>
-python packer-build.py cleanup --build-id <build id> --temporary-network   # for a --subnet-id build
+# Remove what a build or a gate that was killed left behind: instances, the temporary key pair and security group
+python packer-build.py cleanup --build-id <build id> --temporary-network
 ```
 
-`build` prints the new image's ID, and logs the package versions before and after. It doesn't gate the image:
-`gate` does, and the image isn't to be used until its `gate_verdict` is `passed`. `publish` takes only an image
-carrying the given `--build-id` and `gate_verdict = passed`.
+`build` prints the new image's ID, and logs the package versions before and after. It doesn't gate the image.
+
+**Keep a trial image private.** It carries the pipeline's name and tags, so in the CI/CD account it stands next to the
+images that hosts still look up there, as the newest public one:
+
+* Never run `publish` there. A trial that passed the gate would become the newest public image, and those hosts would
+  boot it.
+* Never run `retention` there without `--dry-run`. It would make images private, and delete them, that hosts still use.
+
+`cleanup` leaves the trial's image and its snapshot: they are what a build is for. Delete each by its ID, the image
+first:
+
+```bash
+aws ec2 describe-images --image-ids ami-xxx --query 'Images[0].BlockDeviceMappings[].Ebs.SnapshotId'
+aws ec2 deregister-image --image-id ami-xxx
+aws ec2 delete-snapshot --snapshot-id snap-xxx
+```
+
+### What only the workflow runs
+
+These take the network, the profile and the regions from `/infrahouse/al2023-ecs/args` in image-builder, and the
+pipeline's role there. Start them with a [manual run of the workflow](#schedule-and-manual-runs), not by hand:
+
+| Command | What it does |
+|---------|--------------|
+| `retention` | Makes images private and deletes them, by age, in the four regions |
+| `detect` | Decides whether to build |
+| `build`, without `--subnet-id` | Builds in the pipeline's network |
+| `publish` | Copies an image with the given `--build-id` and `gate_verdict = passed`, makes it public and "latest" |
 
 ## Development
 

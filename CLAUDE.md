@@ -58,16 +58,21 @@ from this repository. Its tests run on 3.9 in CI.
 make bootstrap   # in a virtualenv
 make lint        # black, pylint, shellcheck, packer fmt and validate
 make test        # unit tests
-# real build with a temporary key pair and security group; needs session-manager-plugin
+# a trial, in the CI/CD account: a private image; needs session-manager-plugin
 python packer-build.py build --subnet-id subnet-xxx --iam-instance-profile <name>
-python packer-build.py gate --image-id ami-xxx          # real gate run on an image
-python packer-build.py detect                           # whether a run would build, and why
-python packer-build.py retention --dry-run              # what retention would do in each region
+python packer-build.py gate --image-id ami-xxx          # real gate run on a trial image
 ```
 
-A real build by hand runs in the CI/CD account, not in image-builder, where a policy of the
-organization lets only the two image pipelines' roles make an image. Run it only when the change touches what runs
-on the build instance or the template; unit tests cover the rest. The same goes for a real gate run and
-`al2023_ecs/gate.py`, and for publishing and retention. The build role trusts only this repository's `main`, so a
-real run with the role is a workflow dispatch after the merge (`gh workflow run packer.yml [-f force_build=true]
-[-f retention_dry_run=true] [-f image_id=... -f expected_kernel=...]`).
+A build by hand is a trial. It runs in the CI/CD account, not in image-builder, where a policy of the organization lets
+only the two image pipelines' roles make an image. Run it only when the change touches what runs on the build instance
+or the template; unit tests cover the rest. The same goes for a real gate run and `al2023_ecs/gate.py`. Never run
+`publish`, or `retention` without `--dry-run`, in the CI/CD account: hosts still boot the newest public image there. A
+trial's image and snapshot stay until you delete each by its ID; `cleanup` doesn't.
+
+Retention, change detection, the build in the pipeline's network and publishing are the workflow's. The build role
+trusts only this repository's `main`, so a real run with the role is a workflow dispatch after the merge
+(`gh workflow run packer.yml [-f force_build=true] [-f retention_dry_run=true]
+[-f image_id=... -f expected_kernel=...]`).
+
+The repository and its job logs are public. A step that runs `packer-build.py` sends its output through
+`al2023_ecs/redact.py`, and an image's ID never goes in a step's environment (`tests/test_workflow.py` checks both).
