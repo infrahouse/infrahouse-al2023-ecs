@@ -42,17 +42,18 @@ permissions:
 
 env:
   AWS_REGION: "us-west-1"
-  # The build role in the CI/CD account, from aws-control-303467602807; infrahouse/github-role/aws names it
-  # ih-tf-<repository>-github.
-  ROLE_ARN: "arn:aws:iam::303467602807:role/ih-tf-infrahouse-al2023-ecs-github"
+  # The build role in image-builder, the account that only the image pipelines use, from aws-control-628654596326;
+  # infrahouse/github-role/aws names it ih-tf-<repository>-github. It trusts this repository's main alone.
+  ROLE_ARN: "arn:aws:iam::628654596326:role/ih-tf-infrahouse-al2023-ecs-github"
 
 jobs:
   build:
     name: 'Build, gate and publish image'
-    # Packer builds into the VPC in the CI/CD account and reaches the build instance over SSH, so the job has to land
-    # on a runner in that account. Without the environment label the org's production runners match too, and the
-    # build dies waiting for SSH before any provisioner runs.
-    runs-on: ["self-hosted", "Linux", "noble", "environment:development"]
+    # Any of these runners will do, in whichever account it runs. Packer builds in image-builder, but reaches the build
+    # instance through a Session Manager port-forwarding session (ssh_interface in packer.pkr.hcl), which
+    # session-manager-plugin opens over HTTPS to the SSM endpoints: the runner needs the internet, and no route to the
+    # instance. The job's AWS access is the role it assumes below, not the runner's.
+    runs-on: ["self-hosted", "Linux", "noble"]
     # Each phase assumes the role for its own one-hour session (its MaxSessionDuration), and each step's timeout keeps
     # it inside that session: 15 + 5 minutes for retention and change detection, 45 for the build, 30 for the gate,
     # 30 for publishing. The rest is for the cleanup, which assumes the role once more.
@@ -148,6 +149,39 @@ jobs:
       - name: Packer init
         if: steps.detect.outputs.build == 'true'
         run: packer init .
+
+      # Packer reaches the build instance through a Session Manager port-forwarding session, and runs
+      # session-manager-plugin to carry it. The plugin isn't in InfraHouse's APT repository, where packer comes from, so
+      # this step fetches AWS's Ubuntu package and unpacks it under RUNNER_TEMP: no root, nothing installed on the
+      # runner, the same on any runner. As in infrahouse-ubuntu-pro's workflow.
+      - name: Install the Session Manager plugin
+        if: steps.detect.outputs.build == 'true'
+        env:
+          # AWS's session-manager-plugin package for Ubuntu, from
+          # https://s3.amazonaws.com/session-manager-downloads/plugin/<version>/ubuntu_64bit/session-manager-plugin.deb
+          # Releases: https://github.com/aws/session-manager-plugin/releases
+          # To update: download that version's .deb and .deb.sig, check the signature with AWS's key as
+          # https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-linux-verify-signature.html
+          # says, then set both values here, the checksum from `sha256sum session-manager-plugin.deb`.
+          SESSION_MANAGER_PLUGIN_VERSION: "1.2.896.0"
+          SESSION_MANAGER_PLUGIN_SHA256: "53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e"
+        run: |
+          set -euo pipefail
+          plugin_dir="$RUNNER_TEMP/session-manager-plugin"
+          deb="$plugin_dir/session-manager-plugin.deb"
+          rm -rf "$plugin_dir"
+          mkdir -p "$plugin_dir"
+          url="https://s3.amazonaws.com/session-manager-downloads/plugin/${SESSION_MANAGER_PLUGIN_VERSION}"
+          curl --fail --silent --show-error --location --retry 3 --output "$deb" \
+            "$url/ubuntu_64bit/session-manager-plugin.deb"
+          echo "${SESSION_MANAGER_PLUGIN_SHA256}  ${deb}" | sha256sum -c -
+          dpkg-deb -x "$deb" "$plugin_dir/root"
+          bin_dir="$plugin_dir/root/usr/local/sessionmanagerplugin/bin"
+          # For the steps after this one. Packer runs the plugin by name.
+          echo "$bin_dir" >> "$GITHUB_PATH"
+          # GITHUB_PATH applies from the next step, so put it on this step's PATH too.
+          export PATH="$bin_dir:$PATH"
+          session-manager-plugin --version
 
       - name: Packer build
         id: build
