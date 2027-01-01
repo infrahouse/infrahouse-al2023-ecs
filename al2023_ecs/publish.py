@@ -32,7 +32,7 @@ from al2023_ecs.image import CREATED_BY
 
 LOG = logging.getLogger(__name__)
 
-#: In each publish region, the String parameter with the ID of the image published there. aws-control-303467602807
+#: In each publish region, the String parameter with the ID of the image published there. aws-control-628654596326
 #: creates it with the value :data:`NO_IMAGE` and ignores changes to it.
 LATEST_PARAMETER = "/infrahouse/al2023-ecs/latest/{architecture}"
 

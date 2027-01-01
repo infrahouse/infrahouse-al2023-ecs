@@ -6,7 +6,7 @@ regions, their snapshots, their launch permissions, and each region's "latest" p
 them all, on one simulated clock, and hands out per-region clients the way ``boto3.client(service, region_name)``
 would. Every change is appended to :attr:`FakeAWS.events`, so a test can check the order of what happened.
 
-The fakes enforce the build role's rules from aws-control-303467602807 (slices 2 and 5a), because the code must
+The fakes enforce the build role's rules from aws-control-628654596326, because the code must
 work within them:
 
 - an image may be made public, or stop being public, only while it's tagged ``created_by = infrahouse-al2023-ecs``

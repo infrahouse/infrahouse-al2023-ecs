@@ -6,7 +6,7 @@ register, runs the gate's task (``uname -r``) on it, and passes only if the cont
 exactly one line: the expected kernel. Whatever happens, it then stops the task, deregisters the container
 instance, terminates the host and sweeps by the run's ``build_id``. Nothing goes over SSH.
 
-The gate's cluster, task definition, log group, network and instance profile come from aws-control-303467602807,
+The gate's cluster, task definition, log group, network and instance profile come from aws-control-628654596326,
 through the parameter :data:`GATE_PARAMETER`. The verdict goes on the image, in :data:`VERDICT_TAG`, so that
 publishing can tell an image that passed from one that failed or was never gated.
 """
@@ -24,7 +24,7 @@ from al2023_ecs.image import CREATED_BY
 LOG = logging.getLogger(__name__)
 
 #: SSM parameter (String JSON) with the gate's cluster, task definition, log group, network and instance
-#: profile, from aws-control-303467602807.
+#: profile, from aws-control-628654596326.
 GATE_PARAMETER = "/infrahouse/al2023-ecs/gate"
 
 #: Image tag with the gate's verdict. An image without it was never gated.
