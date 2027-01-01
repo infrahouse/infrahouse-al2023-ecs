@@ -54,8 +54,9 @@ copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, a
    - checks the result (see [What the build checks](#what-the-build-checks))
 7. The instance reboots, and Packer reconnects. `PHASE=verify` checks it runs the patched kernel and removes the old
    one
-8. `PHASE=cleanup` removes what the instance's life left on disk: the ECS agent's state, cloud-init's record
-   of the instance, SSH host keys, `authorized_keys`, logs and caches, the machine ID, and the SSM agent's state
+8. `PHASE=cleanup` removes the files that the instance's life left on disk: the ECS agent's state, cloud-init's
+   record of the instance, SSH host keys, `authorized_keys`, logs and caches, the machine ID, and the SSM agent's
+   state. It [overwrites the private keys](#what-stays-in-free-blocks) first
 9. Packer registers the image, private, in us-west-1
 10. **packer-build.py** tags the image and its snapshot with the release and kernel the provisioner applied,
    removes anything the build left behind, and prints the package versions before and after
@@ -85,11 +86,23 @@ The instance profile is what lets the agent register with Session Manager. The a
 * **The cleanup.** The agent registers the instance, and keeps the registration, its keys, its sessions and its logs
   in `/var/lib/amazon/ssm` and `/var/log/amazon/ssm`. It writes there until the instance stops, and it carries the
   connection that `PHASE=cleanup` reports over, so it can't be stopped first. The cleanup mounts copies in
-  memory over the two, so the agent goes on working, then empties the ones on the disk underneath and fails if
-  anything is left. At the shutdown, systemd stops the agent before it unmounts them. The agent logs to the journal
-  too, so journald also writes to memory from there on.
+  memory over the two, so the agent goes on working, then overwrites and empties the ones on the disk underneath,
+  and fails if anything is left. At the shutdown, systemd stops the agent before it unmounts them. The agent logs to
+  the journal too, so journald also writes to memory from there on.
 
 A host launched from the image finds no registration, and registers under its own ID.
+
+### What stays in free blocks
+
+The image is public, and whoever launches it can read its raw disk. A deleted file's content stays in the file system's
+free blocks until something else is written there, and the snapshot has those blocks too. So the cleanup overwrites what
+must not be read from them, with `shred`, before it deletes it: the build instance's SSH host keys, and the SSM agent's
+directories with its registration key. A failed overwrite fails the build.
+
+The rest is only deleted. Old log lines and directory entries with the build instance's ID, host name and session IDs
+can remain in free blocks. None of them opens anything, and the instance is gone before the image is published. A new
+secret on the build instance's disk needs an overwrite of its own, and only the content that a file has at the end is
+overwritten: a file that is written again may leave its earlier content in other blocks.
 
 ## What the Build Changes
 

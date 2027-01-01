@@ -14,6 +14,10 @@ set -o pipefail
 
 # Where the SSM agent keeps its state and its logs.
 SSM_DIRECTORIES=(/var/lib/amazon/ssm /var/log/amazon/ssm)
+# Settings of its unit that end with the instance's memory.
+SSM_UNIT_OVERRIDES=/run/systemd/system/amazon-ssm-agent.service.d
+SSH_DIRECTORY=/etc/ssh
+MACHINE_ID=/etc/machine-id
 
 wait_for_cloud_init() {
     # cloud-init's per-boot work (repository variables under /etc/dnf/vars among it) finishes after sshd
@@ -79,15 +83,23 @@ remove_ecs_state() {
     rm -f /var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db
 }
 
+overwrite_files() {
+    # Takes find's arguments, and overwrites the files it finds, for what must not be read from the image: private
+    # keys. A deleted file's content stays in the file system's free blocks, the snapshot has those too, and the image
+    # is public. shred writes to the file's own blocks and waits for the disk. If it can't, the phase fails.
+    find "$@" -type f -exec shred --iterations=1 {} +
+}
+
 remove_instance_identity() {
     # What AWS's own ECS image build removes before it registers the image (scripts/cleanup.sh in
     # aws/amazon-ecs-ami): cloud-init's record of this instance, SSH host keys, every authorized_keys
     # (the build key's public half must not open instances launched from the image), the machine ID.
     cloud-init clean --logs
-    rm -f /etc/ssh/ssh_host_*
+    overwrite_files "${SSH_DIRECTORY}" -name 'ssh_host_*'
+    rm -f "${SSH_DIRECTORY}"/ssh_host_*
     rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys
     rm -f /etc/hostname /var/lib/dhclient/dhclient*.lease
-    : > /etc/machine-id
+    : > "${MACHINE_ID}"
 }
 
 remove_logs_and_caches() {
@@ -108,7 +120,7 @@ remove_ssm_state() {
     #
     # The agent writes until the instance stops, and this phase's connection is a session of it: stopped here, it
     # would race Packer for the phase's result. So it goes on running, on copies of the directories in memory. They
-    # are mounted over the ones on the disk, which are emptied underneath.
+    # are mounted over the ones on the disk, which are overwritten and emptied underneath.
     local disk dir
     disk=$(mktemp -d -p /run)
     mount --bind / "${disk}"
@@ -117,8 +129,8 @@ remove_ssm_state() {
 
     # At the shutdown, the agent and its session workers stop before the directories are unmounted, so what they
     # write last stays off the disk as well. Like the mounts, this is gone with the instance's memory.
-    mkdir -p /run/systemd/system/amazon-ssm-agent.service.d
-    cat > /run/systemd/system/amazon-ssm-agent.service.d/50-build.conf <<EOF
+    mkdir -p "${SSM_UNIT_OVERRIDES}"
+    cat > "${SSM_UNIT_OVERRIDES}/50-build.conf" <<EOF
 [Unit]
 RequiresMountsFor=${SSM_DIRECTORIES[*]}
 [Service]
@@ -128,6 +140,7 @@ EOF
     for dir in "${SSM_DIRECTORIES[@]}"; do
         mount -t tmpfs -o mode=0700 tmpfs "${dir}"
         cp --archive "${disk}${dir}/." "${dir}/"
+        overwrite_files "${disk}${dir}"
         find "${disk}${dir}" -mindepth 1 -delete
     done
     systemctl daemon-reload

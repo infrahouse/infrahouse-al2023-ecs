@@ -1,12 +1,15 @@
 """
-Tests for provision.sh: the ECS agent's container is gone before the image is made, or the phase fails.
+Tests for provision.sh: the ECS agent's container is gone before the image is made, and the build instance's private
+keys are overwritten before their files are deleted, or the phase fails.
 
-Sourced, the script only defines its functions. Commands are shell functions here, which bash prefers to programs:
-nothing runs on the host.
+Sourced, the script only defines its functions. Commands are shell functions here, which bash prefers to programs, or
+work on a temporary directory: nothing runs on the host.
 """
 
 import os
+import shutil
 import subprocess
+from pathlib import Path
 from typing import List, Tuple
 
 import pytest
@@ -78,3 +81,143 @@ def test_failed_removal_fails_the_cleanup() -> None:
     status, commands = _remove_ecs_state(r"0a1b2c3d4e5f\n1a2b3c4d5e6f\n", removal_status=1)
     assert status != 0
     assert commands == ["systemctl stop ecs", QUERY, "docker rm --force 0a1b2c3d4e5f"]
+
+
+def _run(script: str, directory: Path, shred_status: int = 0) -> Tuple[int, List[str]]:
+    """
+    Run functions of provision.sh with a shred that logs each file, and whether its content was still there.
+
+    :param script: What to run after the script is sourced. Its lines on file descriptor 3 are the log.
+    :param directory: A temporary directory, for the stand-in.
+    :param shred_status: Exit status of shred.
+    :return: The exit status, and the log.
+    """
+    programs = directory / "programs"
+    programs.mkdir()
+    shred = programs / "shred"
+    shred.write_text(
+        f"""#!/usr/bin/env bash
+[[ "$1" == --iterations=1 ]] || exit 64
+shift
+for file in "$@"; do
+    echo "shred $file: $(cat "$file")" >&3
+    echo overwritten > "$file"
+done
+exit {shred_status}
+"""
+    )
+    shred.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", f"exec 3>&1 1>&2\nsource '{SCRIPT}'\nset +x\n{script}"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env={**os.environ, "PATH": f"{programs}:{os.environ['PATH']}"},
+    )
+    return result.returncode, result.stdout.splitlines()
+
+
+def _ssm_state(directory: Path) -> Tuple[Path, str]:
+    """
+    Lay out a disk with the SSM agent's state.
+
+    :param directory: A temporary directory.
+    :return: The disk, and a script that runs remove_ssm_state on it, with stand-ins for what needs root.
+    """
+    disk = directory / "disk"
+    for name, text in {"state/Vault/Store/EC2RegistrationKey": "a key", "logs/agent.log": "a log"}.items():
+        path = disk / name
+        path.parent.mkdir(parents=True)
+        path.write_text(text)
+    (directory / "memory").mkdir()
+    return (
+        disk,
+        f"""
+        SSM_DIRECTORIES=(/state /logs)
+        SSM_UNIT_OVERRIDES='{directory}/overrides'
+        mktemp() {{ echo '{disk}'; }}
+        mount() {{ echo "mount $*" >&3; }}
+        umount() {{ :; }}
+        systemctl() {{ :; }}
+        mountpoint() {{ return 1; }}
+        cp() {{ echo "copy of ${{2#"{disk}"}}: $(find "$2" -type f -exec cat {{}} +)" >&3; }}
+        remove_ssm_state
+    """,
+    )
+
+
+def test_ssm_state_is_overwritten_on_the_disk_then_deleted(tmp_path: Path) -> None:
+    """The agent gets its copy in memory first. Then each file is overwritten under the mounts, and deleted."""
+    disk, script = _ssm_state(tmp_path)
+    status, log = _run(script, tmp_path)
+    assert status == 0
+    assert [line for line in log if not line.startswith("mount ")] == [
+        "copy of /state/.: a key",
+        f"shred {disk}/state/Vault/Store/EC2RegistrationKey: a key",
+        "copy of /logs/.: a log",
+        f"shred {disk}/logs/agent.log: a log",
+    ]
+    assert sorted(path.name for path in disk.rglob("*")) == ["logs", "state"]
+
+
+def test_failed_overwrite_of_the_ssm_state_fails_the_cleanup(tmp_path: Path) -> None:
+    """A key that can't be overwritten would be in the image: the phase fails, and doesn't hide it by deleting."""
+    disk, script = _ssm_state(tmp_path)
+    status, _ = _run(script, tmp_path, shred_status=1)
+    assert status != 0
+    assert (disk / "state/Vault/Store/EC2RegistrationKey").exists()
+
+
+def _instance_identity(directory: Path) -> Tuple[Path, str]:
+    """
+    Lay out a directory with SSH host keys.
+
+    :param directory: A temporary directory.
+    :return: It, and a script that runs remove_instance_identity on it. rm only logs: other paths are the host's.
+    """
+    ssh = directory / "ssh"
+    ssh.mkdir()
+    for name in ("ssh_host_ed25519_key", "ssh_host_ed25519_key.pub", "ssh_host_ecdsa_key", "sshd_config"):
+        (ssh / name).write_text(name)
+    return (
+        ssh,
+        f"""
+        SSH_DIRECTORY='{ssh}'
+        MACHINE_ID='{directory}/machine-id'
+        cloud-init() {{ :; }}
+        rm() {{ echo "rm $*" >&3; }}
+        remove_instance_identity
+    """,
+    )
+
+
+def test_host_keys_are_overwritten_then_deleted(tmp_path: Path) -> None:
+    """All that is deleted was overwritten before, and sshd's configuration is neither."""
+    ssh, script = _instance_identity(tmp_path)
+    status, log = _run(script, tmp_path)
+    assert status == 0
+    names = ["ssh_host_ecdsa_key", "ssh_host_ed25519_key", "ssh_host_ed25519_key.pub"]
+    assert sorted(log[:3]) == sorted(f"shred {ssh}/{name}: {name}" for name in names)
+    assert log[3] == "rm -f " + " ".join(f"{ssh}/{name}" for name in names)
+    assert (ssh / "sshd_config").read_text() == "sshd_config"
+
+
+def test_failed_overwrite_of_a_host_key_fails_the_cleanup(tmp_path: Path) -> None:
+    """The same for a host key: nothing is deleted after it."""
+    _, script = _instance_identity(tmp_path)
+    status, log = _run(script, tmp_path, shred_status=1)
+    assert status != 0
+    assert not [line for line in log if line.startswith("rm ")]
+
+
+@pytest.mark.skipif(not shutil.which("shred"), reason="no shred here; CI and the build instance have it")
+def test_overwrite_with_the_real_shred(tmp_path: Path) -> None:
+    """The options are ones that shred takes, and the content is gone from the file, which stays for the deletion."""
+    key = tmp_path / "a directory" / "a key"
+    key.parent.mkdir()
+    key.write_text("the key's text")
+    script = f"source '{SCRIPT}'; overwrite_files '{tmp_path}'"
+    subprocess.run(["bash", "-c", script], check=True, timeout=30)
+    assert key.stat().st_size > 0
+    assert b"the key's text" not in key.read_bytes()
