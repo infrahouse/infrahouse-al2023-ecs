@@ -95,8 +95,7 @@ def _run(script: str, directory: Path, shred_status: int = 0) -> Tuple[int, List
     programs = directory / "programs"
     programs.mkdir()
     shred = programs / "shred"
-    shred.write_text(
-        f"""#!/usr/bin/env bash
+    shred.write_text(f"""#!/usr/bin/env bash
 [[ "$1" == --iterations=1 ]] || exit 64
 shift
 for file in "$@"; do
@@ -104,8 +103,7 @@ for file in "$@"; do
     echo overwritten > "$file"
 done
 exit {shred_status}
-"""
-    )
+""")
     shred.chmod(0o755)
     result = subprocess.run(
         ["bash", "-c", f"exec 3>&1 1>&2\nsource '{SCRIPT}'\nset +x\n{script}"],

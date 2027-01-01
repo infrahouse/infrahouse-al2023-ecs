@@ -24,16 +24,13 @@ BASE = f"{BUCKET}/core/guids/0123abcd/x86_64/"
 
 
 def _primary(packages: List[Dict[str, str]]) -> bytes:
-    entries = "".join(
-        f"""<package type="rpm">
+    entries = "".join(f"""<package type="rpm">
   <name>{package['name']}</name>
   <arch>{package.get('arch', 'noarch')}</arch>
   <version epoch="0" ver="{package['ver']}" rel="0.amzn2023"/>
   <summary>s</summary>
 </package>
-"""
-        for package in packages
-    )
+""" for package in packages)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         '<metadata xmlns="http://linux.duke.edu/metadata/common" xmlns:rpm="http://linux.duke.edu/metadata/rpm" '

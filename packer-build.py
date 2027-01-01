@@ -9,6 +9,7 @@ A run of the workflow calls, in order: ``retention`` (age-based retention in eve
 region), ``gate`` (the test gate, which records its verdict on the image), ``publish`` (copies, public, "latest")
 and ``cleanup`` (whatever a build or a gate left behind). See README.md.
 """
+
 import logging
 import os
 import uuid
