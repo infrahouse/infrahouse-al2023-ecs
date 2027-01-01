@@ -355,8 +355,8 @@ for the rest of the job. If it can't, the job ends there: nothing is built, and 
 
 To get from a run to its resources, in the account: everything a run launches, and the image it builds, is tagged
 `build_id = <run ID>-<attempt>`, and CloudTrail has its calls under the session names `packer-retention`,
-`packer-build`, `packer-gate`, `packer-publish` and `packer-build-cleanup`; `packer-role-id` makes none. Put identifiers and unfiltered logs in
-Linear, not in a pull request. Commands run by hand aren't filtered.
+`packer-build`, `packer-gate`, `packer-publish` and `packer-build-cleanup`; `packer-role-id` makes none. Put
+identifiers and unfiltered logs in Linear, not in a pull request. Commands run by hand aren't filtered.
 
 ## Image Tags
 
