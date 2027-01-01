@@ -66,6 +66,9 @@ remove_ecs_state() {
     fi
     systemctl stop docker.socket docker containerd
     rm -rf /var/lib/ecs/data/* /var/log/ecs/*
+    # containerd's database keeps the removed container's record in its free pages, this instance's host name in
+    # it. Nothing else is there, as Docker keeps its images itself; containerd starts a new one.
+    rm -f /var/lib/containerd/io.containerd.metadata.v1.bolt/meta.db
 }
 
 remove_instance_identity() {
@@ -82,6 +85,9 @@ remove_instance_identity() {
 remove_logs_and_caches() {
     dnf clean all
     rm -rf /var/cache/dnf /var/lib/dnf/history*
+    # journald moves to /run first. Otherwise it makes the journal anew for what comes until the instance stops:
+    # the SSM agent's last messages, and this instance's host name on each.
+    journalctl --relinquish-var
     rm -rf /var/log/journal/*
     rm -f /var/log/audit/audit.log /var/log/secure /var/log/wtmp /var/log/messages /var/log/cron /var/log/dnf*.log*
     # patch.py and its facts are in /var/tmp; Packer has already downloaded the facts.

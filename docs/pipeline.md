@@ -86,7 +86,8 @@ The instance profile is what lets the agent register with Session Manager. The a
   in `/var/lib/amazon/ssm` and `/var/log/amazon/ssm`. It writes there until the instance stops, and it carries the
   connection that `PHASE=cleanup` reports over, so it can't be stopped first. The cleanup mounts copies in
   memory over the two, so the agent goes on working, then empties the ones on the disk underneath and fails if
-  anything is left. At the shutdown, systemd stops the agent before it unmounts them.
+  anything is left. At the shutdown, systemd stops the agent before it unmounts them. The agent logs to the journal
+  too, so journald also writes to memory from there on.
 
 A host launched from the image finds no registration, and registers under its own ID.
 
