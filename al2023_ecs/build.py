@@ -25,8 +25,8 @@ from al2023_ecs.image import CREATED_BY, BaseImage, ImageIdentity
 
 LOG = logging.getLogger(__name__)
 
-#: SSM parameter (SecureString JSON) with the build's subnet, security group and SSH key, from
-#: aws-control-303467602807. It mirrors ``/infrahouse/ubuntu-pro/args``.
+#: SSM parameter (SecureString JSON) with the build's subnet, security group, SSH key and instance profile, from
+#: aws-control-628654596326. It mirrors ``/infrahouse/ubuntu-pro/args``.
 ARGS_PARAMETER = "/infrahouse/al2023-ecs/args"
 
 #: Where Packer's manifest post-processor writes, relative to the template directory.
@@ -47,30 +47,44 @@ class BuildNetwork:
     """
     Where the build instance runs and how Packer reaches it.
 
+    Packer's SSH goes through a Session Manager session to the instance's SSM agent, so the instance always needs
+    an instance profile that lets the agent register, and no security group needs an inbound rule.
+
     Either Packer uses a security group and key pair made for this pipeline (all three of
     *security_group_id*, *ssh_keypair_name* and *ssh_private_key*), or none of them, and Packer creates a
-    temporary key pair and a temporary security group open to this host's public IP only.
+    temporary key pair and a temporary security group with no inbound rule.
 
-    :param subnet_id: Subnet to launch the build instance in. It needs a route to the internet.
+    :param subnet_id: Subnet to launch the build instance in. It must give the instance a route to the internet.
+    :param iam_instance_profile: Name of the instance profile the build instance is launched with.
     :param security_group_id: Security group for the build instance.
     :param ssh_keypair_name: Name of the EC2 key pair the instance is launched with.
     :param ssh_private_key: Private key of that key pair.
-    :raises ValueError: When only some of the three are given.
+    :raises ValueError: When there is no instance profile, or only some of the three are given.
     """
 
-    _PARAMETER_KEYS = ("subnet_id", "security_group_id", "ssh_keypair_name", "ssh_private_key")
+    _PARAMETER_KEYS = (
+        "subnet_id",
+        "security_group_id",
+        "ssh_keypair_name",
+        "ssh_private_key",
+        "iam_instance_profile",
+    )
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-arguments,too-many-positional-arguments
         self,
         subnet_id: str,
+        iam_instance_profile: str,
         security_group_id: Optional[str] = None,
         ssh_keypair_name: Optional[str] = None,
         ssh_private_key: Optional[str] = None,
     ):
+        if not iam_instance_profile:
+            raise ValueError("Give iam_instance_profile: Packer reaches the build instance through Session Manager")
         given = [value is not None for value in (security_group_id, ssh_keypair_name, ssh_private_key)]
         if any(given) and not all(given):
             raise ValueError("Give security_group_id, ssh_keypair_name and ssh_private_key all or none")
         self._subnet_id = subnet_id
+        self._iam_instance_profile = iam_instance_profile
         self._security_group_id = security_group_id
         self._ssh_keypair_name = ssh_keypair_name
         self._ssh_private_key = ssh_private_key
@@ -111,8 +125,8 @@ class BuildNetwork:
         The private key goes to Packer as a file readable by this user only, removed when the context
         ends, however it ends. An empty value tells the template to let Packer create a temporary one.
 
-        :return: Context manager yielding ``subnet_id``, ``security_group_id``, ``ssh_keypair_name`` and
-            ``ssh_private_key_file``.
+        :return: Context manager yielding ``subnet_id``, ``security_group_id``, ``ssh_keypair_name``,
+            ``ssh_private_key_file`` and ``iam_instance_profile``.
         """
         if self.is_temporary:
             yield {
@@ -120,6 +134,7 @@ class BuildNetwork:
                 "security_group_id": "",
                 "ssh_keypair_name": "",
                 "ssh_private_key_file": "",
+                "iam_instance_profile": self._iam_instance_profile,
             }
             return
         descriptor, key_file = tempfile.mkstemp(prefix="al2023-ecs-key-", suffix=".pem")
@@ -131,6 +146,7 @@ class BuildNetwork:
                 "security_group_id": self._security_group_id,
                 "ssh_keypair_name": self._ssh_keypair_name,
                 "ssh_private_key_file": key_file,
+                "iam_instance_profile": self._iam_instance_profile,
             }
         finally:
             os.remove(key_file)

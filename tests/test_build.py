@@ -31,6 +31,7 @@ BASE_ID = "ami-0b0b0b0b0b0b0b0b0"
 BASE_NAME = "al2023-ami-ecs-hvm-2023.0.20261119-kernel-6.1-x86_64"
 BUILT_ID = "ami-0123456789abcdef0"
 SNAPSHOT_ID = "snap-0123456789abcdef0"
+PROFILE = "infrahouse-al2023-ecs-build"
 PRIVATE_KEY = "-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-real-key\n-----END OPENSSH PRIVATE KEY-----\n"
 
 FACTS = {
@@ -215,6 +216,7 @@ def _args_ssm(**overrides) -> FakeSSM:
         "security_group_id": "sg-0123456789abcdef0",
         "ssh_keypair_name": "infrahouse-al2023-ecs-key",
         "ssh_private_key": PRIVATE_KEY,
+        "iam_instance_profile": PROFILE,
     }
     args.update(overrides)
     args = {key: value for key, value in args.items() if value is not None}
@@ -238,6 +240,7 @@ def test_network_from_parameter_hands_packer_the_key_as_a_private_file():
             "security_group_id": "sg-0123456789abcdef0",
             "ssh_keypair_name": "infrahouse-al2023-ecs-key",
             "ssh_private_key_file": key_file,
+            "iam_instance_profile": PROFILE,
         }
     assert not os.path.exists(key_file)
 
@@ -252,22 +255,31 @@ def test_network_removes_the_key_file_when_packer_fails():
     assert not os.path.exists(key_file)
 
 
-def test_network_parameter_missing_a_key_names_it_without_the_values():
-    """The error says what's missing, and never prints the parameter, which holds a private key."""
-    with pytest.raises(ValueError, match="security_group_id") as error:
-        BuildNetwork.from_parameter(_args_ssm(security_group_id=None), "/infrahouse/al2023-ecs/args")
-    assert "PRIVATE KEY" not in str(error.value)
+@pytest.mark.parametrize("value", [None, ""])
+@pytest.mark.parametrize("key", ["security_group_id", "iam_instance_profile"])
+def test_network_parameter_missing_a_key_names_it_without_the_values(key, value):
+    """The error names the key that's missing or empty, and never prints the parameter, which holds a private key."""
+    with pytest.raises(ValueError) as error:
+        BuildNetwork.from_parameter(_args_ssm(**{key: value}), "/infrahouse/al2023-ecs/args")
+    assert str(error.value) == f"/infrahouse/al2023-ecs/args has no {key}"
 
 
 def test_network_needs_all_of_group_key_and_private_key_or_none():
     """Half a network (a group but no key) would make Packer create a key the build doesn't expect."""
     with pytest.raises(ValueError, match="all or none"):
-        BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", security_group_id="sg-0123456789abcdef0")
+        BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", PROFILE, security_group_id="sg-0123456789abcdef0")
+
+
+@pytest.mark.parametrize("profile", [None, ""])
+def test_network_needs_an_instance_profile(profile):
+    """Packer reaches the instance through Session Manager, so there is no network without a profile."""
+    with pytest.raises(ValueError, match="iam_instance_profile"):
+        BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", profile)
 
 
 def test_temporary_network_lets_packer_create_key_and_group():
-    """With only a subnet, Packer makes a temporary key pair and a group open to this host only."""
-    network = BuildNetwork("subnet-0a0a0a0a0a0a0a0a0")
+    """With only a subnet and a profile, Packer makes a temporary key pair and a group open to nobody."""
+    network = BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", PROFILE)
     assert network.is_temporary
     with network.packer_variables() as variables:
         assert variables == {
@@ -275,6 +287,7 @@ def test_temporary_network_lets_packer_create_key_and_group():
             "security_group_id": "",
             "ssh_keypair_name": "",
             "ssh_private_key_file": "",
+            "iam_instance_profile": PROFILE,
         }
 
 
@@ -471,7 +484,7 @@ def _image_build(tmp_path, ec2: FakeEC2, packer: FakePacker) -> ImageBuild:
         ssm_client=ssm,
         region=REGION,
         architecture="x86_64",
-        network=BuildNetwork("subnet-0a0a0a0a0a0a0a0a0"),
+        network=BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", PROFILE),
         build_id=BUILD_ID,
         workdir=str(tmp_path),
         packer=packer,
@@ -487,6 +500,7 @@ def test_build_registers_a_private_image_tagged_with_what_was_applied(tmp_path, 
     variables = packer.variables
     assert variables["region"] == REGION
     assert variables["source_ami"] == BASE_ID
+    assert variables["iam_instance_profile"] == PROFILE
     assert variables["ami_name"] == "infrahouse-al2023-ecs-x86_64-20261206013005"
     assert variables["ami_tags"]["created_by"] == "infrahouse-al2023-ecs"
     assert variables["ami_tags"]["base_image_id"] == BASE_ID
