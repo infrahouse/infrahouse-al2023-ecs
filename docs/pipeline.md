@@ -36,24 +36,27 @@ copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, a
 
 ## Build Flow
 
-1. **GitHub Actions** (`.github/workflows/packer.yml`) runs [every 6 hours](#schedule-and-manual-runs), on a runner
-   in the build account
+1. **GitHub Actions** (`.github/workflows/packer.yml`) runs [every 6 hours](#schedule-and-manual-runs), on any of
+   InfraHouse's self-hosted runners: it needs the internet, and no route to the build instance
 2. **packer-build.py retention** applies [retention](#retention) in the four regions
 3. **packer-build.py detect** decides whether to build ([change detection](#change-detection)). If not, the run
    ends here
 4. **packer-build.py** prepares the build:
    - reads AWS's recommended image from `/aws/service/ecs/optimized-ami/amazon-linux-2023/recommended/image_id`
-   - reads the build's subnet, security group and SSH key from `/infrahouse/al2023-ecs/args`
+   - reads the build's subnet, security group, SSH key and instance profile from `/infrahouse/al2023-ecs/args`
    - names the image and computes its tags
-5. **Packer** (`packer.pkr.hcl`) launches a build instance from AWS's image
+5. **Packer** (`packer.pkr.hcl`) launches a build instance from AWS's image, and connects to it
+   [through Session Manager](#the-connection-to-the-build-instance)
 6. **provision.sh** `PHASE=patch` runs **al2023_ecs/patch.py** `apply` on the instance:
    - reads the newest AL2023 release from the `latest` repositories
    - applies that release's security updates, holding the excluded packages back
    - moves the release lock to that release
    - checks the result (see [What the build checks](#what-the-build-checks))
-7. The instance reboots. `PHASE=verify` checks it runs the patched kernel and removes the old one
-8. `PHASE=cleanup` removes what the instance's life left on disk: the ECS agent's state, cloud-init's record
-   of the instance, SSH host keys, `authorized_keys`, logs and caches, the machine ID
+7. The instance reboots, and Packer reconnects. `PHASE=verify` checks it runs the patched kernel and removes the old
+   one
+8. `PHASE=cleanup` removes the files that the instance's life left on disk: the ECS agent's state, cloud-init's
+   record of the instance, SSH host keys, `authorized_keys`, logs and caches, the machine ID, and the SSM agent's
+   state. It [overwrites the private keys](#what-stays-in-free-blocks) first
 9. Packer registers the image, private, in us-west-1
 10. **packer-build.py** tags the image and its snapshot with the release and kernel the provisioner applied,
    removes anything the build left behind, and prints the package versions before and after
@@ -63,6 +66,43 @@ copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, a
     in the three other regions, public in all four, and its ID in each region's "latest"
 13. The workflow's last steps remove anything the build or the gate left behind, and fail the run if retention or
     change detection didn't complete
+
+## The Connection to the Build Instance
+
+Packer's SSH connection runs inside a Session Manager port-forwarding session to the instance's SSM agent. Packer
+opens the session with session-manager-plugin, over HTTPS to the SSM endpoints. So no port is open to anybody: the
+build's security group has no inbound rule, and neither has the temporary one of a [build by hand](#manual-build).
+The instance has a public address only as its way out, as its network has no NAT gateway.
+
+The instance profile is what lets the agent register with Session Manager. The agent is then part of the build:
+
+* **The reboot.** AWS doesn't resume a session after a reboot. The plugin asks for the agent's connection status every
+  5 seconds, and after two "not connected" in a row starts a new session on the same local port
+  (`session_manager_reconnect_on_reboot`).
+* **An upgrade of the agent.** A release's security updates can include the agent, and its package restarts it. It's
+  then away for about 9 seconds (measured), long enough for the plugin to cut the connection in the middle of the
+  `dnf` transaction. So `PHASE=patch` masks the agent's unit while it upgrades: the running agent stays, and the
+  upgraded one starts with the reboot.
+* **The cleanup.** The agent registers the instance, and keeps the registration, its keys, its sessions and its logs
+  in `/var/lib/amazon/ssm` and `/var/log/amazon/ssm`. It writes there until the instance stops, and it carries the
+  connection that `PHASE=cleanup` reports over, so it can't be stopped first. The cleanup mounts copies in
+  memory over the two, so the agent goes on working, then overwrites and empties the ones on the disk underneath,
+  and fails if anything is left. At the shutdown, systemd stops the agent before it unmounts them. The agent logs to
+  the journal too, so journald also writes to memory from there on.
+
+A host launched from the image finds no registration, and registers under its own ID.
+
+### What stays in free blocks
+
+The image is public, and whoever launches it can read its raw disk. A deleted file's content stays in the file system's
+free blocks until something else is written there, and the snapshot has those blocks too. So the cleanup overwrites what
+must not be read from them, with `shred`, before it deletes it: the build instance's SSH host keys, and the SSM agent's
+directories with its registration key. A failed overwrite fails the build.
+
+The rest is only deleted. Old log lines and directory entries with the build instance's ID, host name and session IDs
+can remain in free blocks. None of them opens anything, and the instance is gone before the image is published. A new
+secret on the build instance's disk needs an overwrite of its own, and only the content that a file has at the end is
+overwritten: a file that is written again may leave its earlier content in other blocks.
 
 ## What the Build Changes
 
@@ -283,15 +323,18 @@ Each region reports its public images, every pipeline's, against the "Public AMI
 it. It counts them before it changes anything and subtracts what it made private: EC2 goes on listing an image as
 public for a moment after. The windows are sized from that quota:
 
-* The quota is 20 public images per region in the four regions (Service Quotas `L-0E3CBAB9`, December 2026), shared
-  with the account's other public images, ubuntu-pro's among them: 11 or 12 per region on 2026-12-18.
+* The quota is 20 public images per region in the four regions (Service Quotas `L-0E3CBAB9`, January 2027), for all
+  the public images of the account. This pipeline's are the only ones there until ubuntu-pro's pipeline moves in
+  too. The windows leave it room: in the CI/CD account, where both published until January 2027, the images that
+  weren't ours took 11 or 12 per region on 2026-12-18.
 * In the 90 days to 2026-12-06, AWS's recommended ECS image changed 17 times and AL2023 shipped 23 releases: at most
   40 builds, 0.44 a day; 0.47 a day in the busiest 60 days. The pipeline's first weeks ran faster: 8 images
   published from 2026-12-06 to 2026-12-17, about 0.7 a day.
 * 7 days public after the replacement: each public image of ours but the newest is matched to the one that
   replaced it, a different one for each, published in the last 7 days. So 7 x 0.7 + 1 (the newest, exempt) = 5.9,
-  at most 6 of ours, and 18 of 20 in all. The first value, 14 days, gave 14 x 0.7 + 1 = 10.8: us-east-1 was full
-  on 2026-12-17, with 8 of ours, and every publish from then on was refused (run 50266594098 is one).
+  at most 6 of ours, and 18 of 20 with ubuntu-pro's. The first value, 14 days, gave 14 x 0.7 + 1 = 10.8: in the
+  CI/CD account, us-east-1 was full on 2026-12-17, with 8 of ours, and every publish from then on was refused (run
+  50266594098 is one).
 * 3 days for images never published: time to look into a failed gate or publish, and shorter than the 7, as the
   rule above needs, with days to spare for the 6-hourly runs. 90 days to deregister: ubuntu-pro's rollback depth,
   at the cost of snapshot storage.
@@ -311,6 +354,22 @@ gh workflow run packer.yml -f force_build=true           # build, gate and publi
 gh workflow run packer.yml -f retention_dry_run=true     # only say what retention would do
 gh workflow run packer.yml -f image_id=ami-xxx           # gate an image by hand; nothing is published
 ```
+
+### What the job's log shows
+
+The job's log is public, like the repository. Each step sends the output of `packer-build.py`, Packer's and its errors
+included, through `al2023_ecs/redact.py`, which replaces AWS identifiers: resource and session IDs (`i-***`), ARNs and
+account IDs. The rest of each line stays, and the step still fails when the command does. An image's ID passes from step
+to step in a file, as the log shows each step's environment.
+
+configure-aws-credentials prints the role's unique ID and has no option not to. So the job first runs
+`al2023_ecs/role_id.py`, which assumes the role once to learn that ID, drops the session, and has GitHub mask the ID
+for the rest of the job. If it can't, the job ends there: nothing is built, and the next scheduled run tries again.
+
+To get from a run to its resources, in the account: everything a run launches, and the image it builds, is tagged
+`build_id = <run ID>-<attempt>`, and CloudTrail has its calls under the session names `packer-retention`,
+`packer-build`, `packer-gate`, `packer-publish` and `packer-build-cleanup`; `packer-role-id` makes none. Put
+identifiers and unfiltered logs in Linear, not in a pull request. Commands run by hand aren't filtered.
 
 ## Image Tags
 
@@ -361,27 +420,35 @@ registration, 5 for the task, 1 for its log line, 5 for the termination).
 
 | Resource | Details |
 |----------|---------|
-| Regions | Build and gate in us-west-1, in the CI/CD account; published in us-west-1, us-east-1, us-east-2, us-west-2 |
-| Authentication | OIDC (GitHub Actions), role `ih-tf-infrahouse-al2023-ecs-github` |
-| SSM: `/infrahouse/al2023-ecs/args` | The build network and the copy regions (SecureString JSON), see below |
+| Account | image-builder, which only the image pipelines use |
+| Regions | Build and gate in us-west-1; published in us-west-1, us-east-1, us-east-2, us-west-2 |
+| Authentication | OIDC (GitHub Actions), role `ih-tf-infrahouse-al2023-ecs-github`; it trusts only `main` here |
+| SSM: `/infrahouse/al2023-ecs/args` | The build's network and profile, and the copy regions (SecureString JSON) |
 | SSM: `/infrahouse/al2023-ecs/gate` | The test gate's resources (String JSON), see below |
 | SSM: `/infrahouse/al2023-ecs/latest/x86_64` | In each of the four regions: the image published there |
 | SSM: `/aws/service/ecs/.../recommended/image_id` | AWS's recommended ECS-optimized AL2023 image |
 
-The role, the args parameter and the network it names (subnet, security group, SSH key pair) come from
-aws-control-303467602807. The parameter holds `region`, `subnet_id`, `security_group_id`, `ssh_keypair_name`,
-`ssh_private_key` and `ami_regions` (the copy regions, without the build region), like ubuntu-pro's
-`/infrahouse/ubuntu-pro/args`. Terraform creates each region's "latest" with the value `none` and ignores changes
-to it; the pipeline writes it.
+The role, the args parameter and what it names (subnet, security group, SSH key pair, instance profile) come from
+aws-control-628654596326. The parameter holds `region`, `subnet_id`, `security_group_id`, `ssh_keypair_name`,
+`ssh_private_key`, `iam_instance_profile` and `ami_regions` (the copy regions, without the build region), like
+ubuntu-pro's `/infrahouse/ubuntu-pro/args`. Terraform creates each region's "latest" with the value `none` and ignores
+changes to it; the pipeline writes it. A policy of the organization lets only the two image pipelines' roles make or
+share an image in the account, and locks `args` and `gate`: changing either starts with a pull request in aws-control
+(aws-control-628654596326's `CLAUDE.md`, "The Publishing Policy").
 
 The build role needs `ssm:GetParameter` on both parameters, what Packer needs to launch an instance and
 register an image (`ec2:RunInstances`, `ec2:CreateImage`, `ec2:Describe*`, `ec2:CreateTags` on the instance,
 volume, image and snapshot), and `ec2:TerminateInstances` and `ec2:StopInstances` on instances tagged
-`created_by = infrahouse-al2023-ecs`. A build without the pipeline's network (`--subnet-id`, below) also creates
-and deletes a key pair and a security group.
+`created_by = infrahouse-al2023-ecs`. For the [connection](#the-connection-to-the-build-instance) it needs
+`iam:GetInstanceProfile` on the build instance's profile and `iam:PassRole` on its role (to EC2 only),
+`ssm:StartSession` on the instances tagged `created_by = infrahouse-al2023-ecs` and on the document
+`AWS-StartPortForwardingSession`, `ssm:GetConnectionStatus` on those instances, `ec2:DescribeInstanceStatus`, and
+`ssm:TerminateSession` and `ssmmessages:OpenDataChannel` on its own sessions. The build instance's own role allows
+what its SSM agent needs for Session Manager, and nothing in ECS. A build without the pipeline's network
+(`--subnet-id`, below) also creates and deletes a key pair and a security group.
 
 The test gate's cluster (`infrahouse-al2023-ecs-gate`), task definition, log group, security group and the host's
-instance profile also come from aws-control-303467602807, which writes them to `/infrahouse/al2023-ecs/gate`.
+instance profile also come from aws-control-628654596326, which writes them to `/infrahouse/al2023-ecs/gate`.
 For the gate, the build role needs `iam:PassRole` on the host's role (to EC2 only), `ecs:ListContainerInstances`,
 `ecs:DescribeContainerInstances` and `ecs:DeregisterContainerInstance` in the gate's cluster, `ecs:RunTask` of the
 gate's task definition in that cluster, `ecs:DescribeTasks` and `ecs:StopTask` there, read access to the gate's
@@ -392,9 +459,9 @@ To publish and retire images, in the four regions and only on what it created: `
 in us-west-1, with `created_by` on the copy and its snapshots at creation; the launch permission for the group
 `all`, added and removed, only while an image is tagged `created_by` and `gate_verdict = passed`;
 `ec2:DeregisterImage` and `ec2:DeleteSnapshot` on what's tagged `created_by`; and `ssm:GetParameter` and
-`ssm:PutParameter` on the four "latest" parameters. The four regions allow public images (infrahouse-ubuntu-pro's
-Terraform unblocks them), and EBS encryption by default is off in each: a copy made with it on would be encrypted,
-and couldn't be public.
+`ssm:PutParameter` on the four "latest" parameters. aws-control-628654596326 allows public images in the four
+regions and keeps EBS encryption by default off in each: a copy made with it on would be encrypted, and couldn't be
+public.
 
 ## Key Files
 
@@ -409,46 +476,72 @@ and couldn't be public.
 | `al2023_ecs/image.py` | The base image lookup, the image name and tags |
 | `al2023_ecs/patch.py` | Runs on the build instance: release selection, security upgrade, the checks |
 | `al2023_ecs/publish.py` | Copies, makes public and advertises an image that passed the gate |
+| `al2023_ecs/redact.py` | Keeps AWS identifiers out of the workflow's public log |
 | `al2023_ecs/release.py` | The newest AL2023 release, read on the runner from the repositories' metadata |
 | `al2023_ecs/retention.py` | Age-based retention in the four regions |
+| `al2023_ecs/role_id.py` | Masks the role's unique ID in the workflow's public log |
 | `provision.sh` | Runs on the build instance: the phases, and the cleanup before imaging |
 | `.github/workflows/packer.yml` | The workflow: every 6 hours, and by hand |
 | `.github/workflows/python-CI.yml` | Lint and unit tests on pull requests |
-| `tests/` | pytest suite: the build, the gate, change detection, publishing and retention |
+| `tests/` | pytest suite: the build, the gate, change detection, publishing, retention, the cleanup, the log |
 
 `al2023_ecs/patch.py` runs on the build instance with its own `python3` (3.9 on AL2023), so it uses only the
 standard library and `dnf`. CI runs its tests on 3.9 too.
 
 ## Manual Build
 
-Requires Packer, Python 3 with `requirements.txt`, and AWS credentials for the build account.
+A build by hand is a trial: a private image, to try a change to the template or to what runs on the build instance,
+and to be deleted afterwards. It can't run in image-builder, where only the workflow can make an image (see
+[AWS Integration](#aws-integration)). It runs in another account, such as the CI/CD account, with a network and an
+instance profile given by hand.
+
+Requires Packer, session-manager-plugin, Python 3 with `requirements.txt`, and AWS credentials. The gate also needs its
+resources and the parameter that names them, which the CI/CD account still has.
 
 ```bash
 packer init .
 
-# With the pipeline's network from /infrahouse/al2023-ecs/args, as the workflow does
-python packer-build.py build
+# Packer creates a temporary key pair, and a security group without an inbound rule. The subnet must give the
+# instance a public IP and a route to the internet. The profile's role must let the instance's SSM agent register
+# with Session Manager.
+python packer-build.py build --subnet-id subnet-xxx --iam-instance-profile <name> --build-id <build id>
 
-# Without it: Packer creates a temporary key pair, and a security group open to this host's public IP only.
-# The subnet must give the instance a public IP and a route to the internet.
-python packer-build.py build --subnet-id subnet-xxx
-
-# Gate the image the build printed (the workflow does this right after the build)
+# Gate the image the build printed
 python packer-build.py gate --image-id ami-xxx --build-id <build id>
 
-# What the workflow does around the build: retention (dry run first), change detection, publishing
-python packer-build.py retention --dry-run
-python packer-build.py detect
-python packer-build.py publish --image-id ami-xxx --build-id <build id>
-
-# Remove what a build or a gate left behind (the workflow's last step does this)
-python packer-build.py cleanup --build-id <build id>
-python packer-build.py cleanup --build-id <build id> --temporary-network   # for a --subnet-id build
+# Remove what a build or a gate that was killed left behind: instances, the temporary key pair and security group
+python packer-build.py cleanup --build-id <build id> --temporary-network
 ```
 
-`build` prints the new image's ID, and logs the package versions before and after. It doesn't gate the image:
-`gate` does, and the image isn't to be used until its `gate_verdict` is `passed`. `publish` takes only an image
-carrying the given `--build-id` and `gate_verdict = passed`.
+`build` prints the new image's ID, and logs the package versions before and after. It doesn't gate the image.
+
+**Keep a trial image private.** It carries the pipeline's name and tags, so in the CI/CD account it stands next to the
+images that hosts still look up there, as the newest public one:
+
+* Never run `publish` there. A trial that passed the gate would become the newest public image, and those hosts would
+  boot it.
+* Never run `retention` there without `--dry-run`. It would make private, or delete, images that hosts still use.
+
+`cleanup` leaves the trial's image and its snapshot: they are what a build is for. Delete each by its ID, the image
+first:
+
+```bash
+aws ec2 describe-images --image-ids ami-xxx --query 'Images[0].BlockDeviceMappings[].Ebs.SnapshotId'
+aws ec2 deregister-image --image-id ami-xxx
+aws ec2 delete-snapshot --snapshot-id snap-xxx
+```
+
+### What only the workflow runs
+
+These take the network, the profile and the regions from `/infrahouse/al2023-ecs/args` in image-builder, and the
+pipeline's role there. Start them with a [manual run of the workflow](#schedule-and-manual-runs), not by hand:
+
+| Command | What it does |
+|---------|--------------|
+| `retention` | Makes images private and deletes them, by age, in the four regions |
+| `detect` | Decides whether to build |
+| `build`, without `--subnet-id` | Builds in the pipeline's network |
+| `publish` | Copies an image with the given `--build-id` and `gate_verdict = passed`, makes it public and "latest" |
 
 ## Development
 
@@ -461,6 +554,8 @@ make test        # unit tests
 ## Requirements
 
 * [Packer](https://www.packer.io/) >= 1.10.0, with the
-  [Amazon plugin](https://github.com/hashicorp/packer-plugin-amazon) 1.3.10 (`packer init .`)
+  [Amazon plugin](https://github.com/hashicorp/packer-plugin-amazon) 1.8.4 (`packer init .`)
+* [session-manager-plugin](https://github.com/aws/session-manager-plugin), which Packer runs to reach the build
+  instance; the workflow fetches its own, 1.2.896.0
 * Python 3 with `requirements.txt` (`requirements-dev.txt` for development)
 * [ShellCheck](https://www.shellcheck.net/) for `make lint`

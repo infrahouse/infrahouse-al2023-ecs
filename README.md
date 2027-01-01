@@ -17,12 +17,15 @@ The image is public and free to use, x86_64, in us-west-1, us-east-1, us-east-2 
 
 Look up the newest image by owner and name. This works from any AWS account.
 
+**If you used this image before January 2027:** its owner was `303467602807` until then. Images of that owner get no
+more updates. Change the owner in your lookup to `628654596326`, as in the examples below, and apply.
+
 ### Terraform
 
 ```hcl
 data "aws_ami" "al2023_ecs" {
   most_recent = true
-  owners      = ["303467602807"] # InfraHouse
+  owners      = ["628654596326"] # InfraHouse
 
   filter {
     name   = "name"
@@ -65,7 +68,7 @@ resource "aws_launch_template" "ecs" {
 ### AWS CLI
 
 ```bash
-aws ec2 describe-images --owners 303467602807 \
+aws ec2 describe-images --owners 628654596326 \
     --filters "Name=name,Values=infrahouse-al2023-ecs-x86_64-*" "Name=is-public,Values=true" \
     --query 'sort_by(Images, &CreationDate)[-1].ImageId' --output text
 ```

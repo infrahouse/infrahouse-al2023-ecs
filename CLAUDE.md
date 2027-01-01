@@ -11,18 +11,19 @@ This contains InfraHouse's comprehensive coding standards for Terraform, Python,
 ## Project Overview
 
 This repository builds AWS's ECS-optimized Amazon Linux 2023 image with the security updates of the newest
-AL2023 release, and registers it as a private image in us-west-1. Docker, containerd, runc and ecs-init stay at
-the versions in AWS's image. A test gate then boots the image in ECS and records its verdict on it. An image that
-passed is copied to us-east-1, us-east-2 and us-west-2, made public in all four regions, and its ID written to
-each region's `/infrahouse/al2023-ecs/latest/x86_64`. A GitHub Actions workflow runs every 6 hours and builds only
-when AWS's recommended ECS image or the newest AL2023 release moved past the newest published image; age-based
-retention runs first. It is modeled on infrahouse-ubuntu-pro. The plan lives in Linear: project P-IH-6, ticket
-IH-210.
+AL2023 release, and registers it as a private image in us-west-1, in the image-builder account. Docker,
+containerd, runc and ecs-init stay at the versions in AWS's image. A test gate then boots the image in ECS and
+records its verdict on it. An image that passed is copied to us-east-1, us-east-2 and us-west-2, made public in
+all four regions, and its ID written to each region's `/infrahouse/al2023-ecs/latest/x86_64`. A GitHub Actions
+workflow runs every 6 hours and builds only when AWS's recommended ECS image or the newest AL2023 release moved
+past the newest published image; age-based retention runs first. It is modeled on infrahouse-ubuntu-pro. The
+plan lives in Linear: project P-IH-6, ticket IH-210.
 
 ## Architecture
 
-1. **`.github/workflows/packer.yml`** runs every 6 hours (`17 3,9,15,21 * * *`) and by manual dispatch, on a
-   self-hosted runner in the build account
+1. **`.github/workflows/packer.yml`** runs every 6 hours (`17 3,9,15,21 * * *`) and by manual dispatch, on any
+   self-hosted runner: it needs no route to the build instance. Its role, network and parameters come from
+   aws-control-628654596326
 2. **`packer-build.py retention`** (`al2023_ecs/retention.py`): age-based retention in the four regions, first,
    `continue-on-error`; the run ends red if it failed. **`packer-build.py detect`** (`al2023_ecs/detect.py`,
    `al2023_ecs/release.py`): build when forced, when nothing is published, or when AWS's recommended image or the
@@ -31,8 +32,10 @@ IH-210.
 3. **`packer-build.py`** (click: `retention`, `detect`, `build`, `gate`, `publish`, `cleanup`) calls
    `al2023_ecs/build.py`: base image from AWS's SSM parameter, network from `/infrahouse/al2023-ecs/args`, image
    name and tags (`al2023_ecs/image.py`)
-4. **`packer.pkr.hcl`** launches the build instance and runs **`provision.sh`** in phases: `patch`, a reboot,
-   `verify`, `cleanup`
+4. **`packer.pkr.hcl`** launches the build instance, connects to it through Session Manager, and runs
+   **`provision.sh`** in phases: `patch`, a reboot, `verify`, `cleanup`. The connection is a session of the
+   instance's SSM agent: an agent that is away for 10 seconds other than for the reboot fails the build, so nothing
+   may restart or stop it. `cleanup` removes its state from the disk while it runs
 5. **`al2023_ecs/patch.py`** runs on the build instance: picks the newest release, runs
    `dnf upgrade --releasever=<release> --security` with the excludes, moves the release lock, checks the result
 6. After Packer registers the image, `al2023_ecs/build.py` tags it with the release and kernel, and removes
@@ -55,14 +58,22 @@ from this repository. Its tests run on 3.9 in CI.
 make bootstrap   # in a virtualenv
 make lint        # black, pylint, shellcheck, packer fmt and validate
 make test        # unit tests
-python packer-build.py build --subnet-id subnet-xxx   # real build with a temporary key pair and security group
-python packer-build.py gate --image-id ami-xxx          # real gate run on an image
-python packer-build.py detect                           # whether a run would build, and why
-python packer-build.py retention --dry-run              # what retention would do in each region
+# a trial, in the CI/CD account: a private image; needs session-manager-plugin
+python packer-build.py build --subnet-id subnet-xxx --iam-instance-profile <name>
+python packer-build.py gate --image-id ami-xxx          # real gate run on a trial image
 ```
 
-A real build needs AWS credentials for the build account. Run it only when the change touches what runs on the
-build instance or the template; unit tests cover the rest. The same goes for a real gate run and
-`al2023_ecs/gate.py`, and for publishing and retention. The build role trusts only GitHub's OIDC, so a real run
-with the role is a workflow dispatch (`gh workflow run packer.yml --ref <branch> [-f force_build=true]
-[-f retention_dry_run=true] [-f image_id=... -f expected_kernel=...]`).
+A build by hand is a trial. It runs in the CI/CD account, not in image-builder, where a policy of the organization lets
+only the two image pipelines' roles make an image. Run it only when the change touches what runs on the build instance
+or the template; unit tests cover the rest. The same goes for a real gate run and `al2023_ecs/gate.py`. Never run
+`publish`, or `retention` without `--dry-run`, in the CI/CD account: hosts still boot the newest public image there. A
+trial's image and snapshot stay until you delete each by its ID; `cleanup` doesn't.
+
+Retention, change detection, the build in the pipeline's network and publishing are the workflow's. The build role
+trusts only this repository's `main`, so a real run with the role is a workflow dispatch after the merge
+(`gh workflow run packer.yml [-f force_build=true] [-f retention_dry_run=true]
+[-f image_id=... -f expected_kernel=...]`).
+
+The repository and its job logs are public. A step that runs `packer-build.py` sends its output through
+`al2023_ecs/redact.py`, an image's ID never goes in a step's environment, and `al2023_ecs/role_id.py` masks the role's
+unique ID before the first step that assumes the role (`tests/test_workflow.py` checks all three).

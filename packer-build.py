@@ -50,12 +50,17 @@ def cli(debug: bool) -> None:
     "--args-parameter",
     default=ARGS_PARAMETER,
     show_default=True,
-    help="SSM parameter with the build's subnet, security group and SSH key.",
+    help="SSM parameter with the build's subnet, security group, SSH key and instance profile.",
 )
 @click.option(
     "--subnet-id",
-    help="Build in this subnet with a temporary key pair and a temporary security group open to this host's "
-    "public IP only, instead of what --args-parameter holds. For builds outside CI.",
+    help="Build in this subnet, with --iam-instance-profile, a temporary key pair and a temporary security group "
+    "without an inbound rule, instead of what --args-parameter holds. For builds outside CI.",
+)
+@click.option(
+    "--iam-instance-profile",
+    help="With --subnet-id: the instance profile to launch the build instance with. Its role must let the "
+    "instance's SSM agent register with Session Manager, which Packer connects through.",
 )
 @click.option(
     "--build-id",
@@ -72,15 +77,23 @@ def build(  # pylint: disable=too-many-arguments,too-many-positional-arguments
     region: str,
     architecture: str,
     args_parameter: str,
-    subnet_id: str,
+    subnet_id: Optional[str],
+    iam_instance_profile: Optional[str],
     build_id: str,
     instance_type: str,
     image_id_file: Optional[str],
 ) -> None:
     """Build and register the image; print its ID. The gate isn't run: `gate` does that."""
+    if subnet_id and not iam_instance_profile:
+        raise click.UsageError("--subnet-id needs --iam-instance-profile: Packer connects through Session Manager")
+    if iam_instance_profile and not subnet_id:
+        raise click.UsageError("--iam-instance-profile needs --subnet-id: without it, --args-parameter names both")
     ec2 = boto3.client("ec2", region_name=region)
     ssm = boto3.client("ssm", region_name=region)
-    network = BuildNetwork(subnet_id) if subnet_id else BuildNetwork.from_parameter(ssm, args_parameter)
+    if subnet_id:
+        network = BuildNetwork(subnet_id, iam_instance_profile)
+    else:
+        network = BuildNetwork.from_parameter(ssm, args_parameter)
     image_id = ImageBuild(
         ec2_client=ec2,
         ssm_client=ssm,

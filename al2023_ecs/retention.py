@@ -51,9 +51,10 @@ LOG = logging.getLogger(__name__)
 
 # How the three windows are sized (IH-210 slice 5b, shortened on 2026-12-18; docs/pipeline.md has the same):
 #
-# The "Public AMIs" quota is 20 in each of the four regions (Service Quotas, L-0E3CBAB9, December 2026), shared
-# with the account's other public images, ubuntu-pro's among them. On 2026-12-18 those took 11 or 12 of the 20
-# slots, depending on the region.
+# The "Public AMIs" quota is 20 in each of the four regions (Service Quotas, L-0E3CBAB9, January 2027), for all the
+# account's public images. This pipeline's are the only ones in image-builder until ubuntu-pro's pipeline moves in
+# too, and the windows leave it room: in the CI/CD account, where both published until January 2027, the images that
+# weren't ours took 11 or 12 of the 20 slots on 2026-12-18, depending on the region.
 #
 # This pipeline builds when AWS's recommended ECS image or the newest AL2023 release changes. In the 90 days to
 # 2026-12-06, AWS's recommended image changed 17 times and AL2023 shipped 23 releases: at most 40 builds, 0.44 a
@@ -66,9 +67,9 @@ LOG = logging.getLogger(__name__)
 #
 #     public images of ours <= PUBLIC_DAYS x 0.7 + 1 (the newest, exempt) = 7 x 0.7 + 1 = 5.9
 #
-# so at most 6, and 6 + 12 = 18 of 20, two slots spare. At 14 days it was 14 x 0.7 + 1 = 10.8: us-east-1 was full
-# on 2026-12-17, with 8 of ours, and every publish from then on was refused (run 50266594098 is one). Size it from
-# published images, never from runs: the schedule runs every 6 hours and mostly builds nothing.
+# so at most 6, and 6 + 12 = 18 of 20, two slots spare. At 14 days it was 14 x 0.7 + 1 = 10.8: in the CI/CD account,
+# us-east-1 was full on 2026-12-17, with 8 of ours, and every publish from then on was refused (run 50266594098 is
+# one). Size it from published images, never from runs: the schedule runs every 6 hours and mostly builds nothing.
 
 #: Days a published image stays public after a newer one was published in its region: how long an image ID in
 #: someone's launch template keeps launching after it's replaced, and what bounds this pipeline's share of the
