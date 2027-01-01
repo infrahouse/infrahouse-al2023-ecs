@@ -502,7 +502,7 @@ images that hosts still look up there, as the newest public one:
 
 * Never run `publish` there. A trial that passed the gate would become the newest public image, and those hosts would
   boot it.
-* Never run `retention` there without `--dry-run`. It would make images private, and delete them, that hosts still use.
+* Never run `retention` there without `--dry-run`. It would make private, or delete, images that hosts still use.
 
 `cleanup` leaves the trial's image and its snapshot: they are what a build is for. Delete each by its ID, the image
 first:
