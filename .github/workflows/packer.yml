@@ -104,6 +104,13 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # configure-aws-credentials prints the role's unique ID, and this log is public. So this step learns the ID first,
+      # with a session of its own that it drops, and masks it for the rest of the job. If it can't, the job ends here.
+      # Its output is the mask, so it doesn't go through the filter.
+      - name: Mask the role's unique ID
+        timeout-minutes: 5
+        run: python -m al2023_ecs.role_id
+
       # Retention and change detection share one session: together they're bounded at 20 minutes.
       - name: Configure AWS Credentials for retention and change detection
         id: retention-credentials

@@ -42,3 +42,15 @@ def test_steps_fail_with_the_command_before_the_filter() -> None:
 def test_image_id_is_in_no_environment_and_no_command() -> None:
     """The log shows a step's environment and its expanded commands: of an image's ID, only whether there is one."""
     assert re.findall(r"\$\{\{[^}]*image_id[^}]*\}\}", _workflow()) == ["${{ inputs.image_id != '' }}"]
+
+
+def test_role_id_is_masked_before_the_first_credentials_step() -> None:
+    """configure-aws-credentials prints the role's unique ID, so the mask comes first, in every run, or the job ends."""
+    steps = re.split(r"^      - ", _workflow(), flags=re.MULTILINE)
+    masks = [number for number, step in enumerate(steps) if "al2023_ecs.role_id" in step]
+    credentials = [number for number, step in enumerate(steps) if "configure-aws-credentials@" in step]
+    assert len(masks) == 1
+    assert len(credentials) == 5
+    assert masks[0] < credentials[0]
+    assert "if:" not in steps[masks[0]]
+    assert "continue-on-error" not in steps[masks[0]]

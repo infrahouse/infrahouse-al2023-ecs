@@ -75,4 +75,5 @@ trusts only this repository's `main`, so a real run with the role is a workflow 
 [-f image_id=... -f expected_kernel=...]`).
 
 The repository and its job logs are public. A step that runs `packer-build.py` sends its output through
-`al2023_ecs/redact.py`, and an image's ID never goes in a step's environment (`tests/test_workflow.py` checks both).
+`al2023_ecs/redact.py`, an image's ID never goes in a step's environment, and `al2023_ecs/role_id.py` masks the role's
+unique ID before the first step that assumes the role (`tests/test_workflow.py` checks all three).

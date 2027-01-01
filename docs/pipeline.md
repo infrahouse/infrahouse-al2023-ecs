@@ -349,9 +349,13 @@ included, through `al2023_ecs/redact.py`, which replaces AWS identifiers: resour
 account IDs. The rest of each line stays, and the step still fails when the command does. An image's ID passes from step
 to step in a file, as the log shows each step's environment.
 
+configure-aws-credentials prints the role's unique ID and has no option not to. So the job first runs
+`al2023_ecs/role_id.py`, which assumes the role once to learn that ID, drops the session, and has GitHub mask the ID
+for the rest of the job. If it can't, the job ends there: nothing is built, and the next scheduled run tries again.
+
 To get from a run to its resources, in the account: everything a run launches, and the image it builds, is tagged
 `build_id = <run ID>-<attempt>`, and CloudTrail has its calls under the session names `packer-retention`,
-`packer-build`, `packer-gate`, `packer-publish` and `packer-build-cleanup`. Put identifiers and unfiltered logs in
+`packer-build`, `packer-gate`, `packer-publish` and `packer-build-cleanup`; `packer-role-id` makes none. Put identifiers and unfiltered logs in
 Linear, not in a pull request. Commands run by hand aren't filtered.
 
 ## Image Tags
@@ -462,6 +466,7 @@ public.
 | `al2023_ecs/redact.py` | Keeps AWS identifiers out of the workflow's public log |
 | `al2023_ecs/release.py` | The newest AL2023 release, read on the runner from the repositories' metadata |
 | `al2023_ecs/retention.py` | Age-based retention in the four regions |
+| `al2023_ecs/role_id.py` | Masks the role's unique ID in the workflow's public log |
 | `provision.sh` | Runs on the build instance: the phases, and the cleanup before imaging |
 | `.github/workflows/packer.yml` | The workflow: every 6 hours, and by hand |
 | `.github/workflows/python-CI.yml` | Lint and unit tests on pull requests |
