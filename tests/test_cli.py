@@ -8,7 +8,7 @@ import importlib.util
 import json
 import os
 from types import ModuleType
-from typing import Any, Dict, List
+from typing import Any, Dict, List, NoReturn, Optional
 
 import pytest
 from click.testing import CliRunner
@@ -28,7 +28,9 @@ ARGS = {
 class FakeSSM:  # pylint: disable=too-few-public-methods
     """SSM client that holds the build's arguments."""
 
-    def get_parameter(self, Name, WithDecryption=False):  # pylint: disable=invalid-name
+    def get_parameter(  # pylint: disable=invalid-name
+        self, Name: str, WithDecryption: bool = False
+    ) -> Dict[str, Dict[str, str]]:
         """Return the arguments, which are a SecureString."""
         assert WithDecryption
         return {"Parameter": {"Name": Name, "Value": json.dumps(ARGS)}}
@@ -39,7 +41,7 @@ class FakeBuild:  # pylint: disable=too-few-public-methods
 
     variables: List[Dict[str, str]] = []
 
-    def __init__(self, **options: Any):
+    def __init__(self, **options: Any) -> None:
         self._network = options["network"]
 
     def run(self) -> str:
@@ -50,7 +52,7 @@ class FakeBuild:  # pylint: disable=too-few-public-methods
 
 
 @pytest.fixture(name="script")
-def fixture_script(monkeypatch) -> ModuleType:
+def fixture_script(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     """packer-build.py, with no way to AWS: its clients are fakes, and so is the build."""
     path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "packer-build.py")
     spec = importlib.util.spec_from_file_location("packer_build", path)
@@ -58,11 +60,15 @@ def fixture_script(monkeypatch) -> ModuleType:
     spec.loader.exec_module(script)
     FakeBuild.variables = []
     monkeypatch.setattr(script, "ImageBuild", FakeBuild)
-    monkeypatch.setattr(script.boto3, "client", lambda service, region_name: FakeSSM() if service == "ssm" else None)
+
+    def client(service: str, region_name: str) -> Optional[FakeSSM]:  # pylint: disable=unused-argument
+        return FakeSSM() if service == "ssm" else None
+
+    monkeypatch.setattr(script.boto3, "client", client)
     return script
 
 
-def test_build_takes_the_profile_from_the_parameter(script):
+def test_build_takes_the_profile_from_the_parameter(script: ModuleType) -> None:
     """The workflow's build: everything, the instance profile too, comes from args."""
     result = CliRunner().invoke(script.cli, ["build"])
     assert result.exit_code == 0, result.output
@@ -71,7 +77,7 @@ def test_build_takes_the_profile_from_the_parameter(script):
     assert variables["iam_instance_profile"] == "profile-from-args"
 
 
-def test_build_by_hand_takes_the_profile_as_an_option(script):
+def test_build_by_hand_takes_the_profile_as_an_option(script: ModuleType) -> None:
     """A build in a subnet of one's own: its profile is the option's, and Packer makes the key pair and the group."""
     result = CliRunner().invoke(script.cli, ["build", "--subnet-id", SUBNET, "--iam-instance-profile", PROFILE])
     assert result.exit_code == 0, result.output
@@ -93,10 +99,12 @@ def test_build_by_hand_takes_the_profile_as_an_option(script):
         (["--iam-instance-profile", PROFILE], "--subnet-id"),
     ],
 )
-def test_build_by_hand_needs_both_options_and_says_so_at_once(script, monkeypatch, options, missing):
+def test_build_by_hand_needs_both_options_and_says_so_at_once(
+    script: ModuleType, monkeypatch: pytest.MonkeyPatch, options: List[str], missing: str
+) -> None:
     """One option without the other is refused before any call to AWS, and the message names the missing one."""
 
-    def no_aws(*_args, **_kwargs):
+    def no_aws(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise AssertionError("called AWS before checking the options")
 
     monkeypatch.setattr(script.boto3, "client", no_aws)

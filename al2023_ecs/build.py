@@ -77,7 +77,7 @@ class BuildNetwork:
         security_group_id: Optional[str] = None,
         ssh_keypair_name: Optional[str] = None,
         ssh_private_key: Optional[str] = None,
-    ):
+    ) -> None:
         if not iam_instance_profile:
             raise ValueError("Give iam_instance_profile: Packer reaches the build instance through Session Manager")
         given = [value is not None for value in (security_group_id, ssh_keypair_name, ssh_private_key)]

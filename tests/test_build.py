@@ -9,7 +9,7 @@ import json
 import os
 import stat
 from datetime import datetime, timezone
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import pytest
 from botocore.exceptions import ClientError
@@ -257,7 +257,7 @@ def test_network_removes_the_key_file_when_packer_fails():
 
 @pytest.mark.parametrize("value", [None, ""])
 @pytest.mark.parametrize("key", ["security_group_id", "iam_instance_profile"])
-def test_network_parameter_missing_a_key_names_it_without_the_values(key, value):
+def test_network_parameter_missing_a_key_names_it_without_the_values(key: str, value: Optional[str]) -> None:
     """The error names the key that's missing or empty, and never prints the parameter, which holds a private key."""
     with pytest.raises(ValueError) as error:
         BuildNetwork.from_parameter(_args_ssm(**{key: value}), "/infrahouse/al2023-ecs/args")
@@ -271,7 +271,7 @@ def test_network_needs_all_of_group_key_and_private_key_or_none():
 
 
 @pytest.mark.parametrize("profile", [None, ""])
-def test_network_needs_an_instance_profile(profile):
+def test_network_needs_an_instance_profile(profile: Optional[str]) -> None:
     """Packer reaches the instance through Session Manager, so there is no network without a profile."""
     with pytest.raises(ValueError, match="iam_instance_profile"):
         BuildNetwork("subnet-0a0a0a0a0a0a0a0a0", profile)
