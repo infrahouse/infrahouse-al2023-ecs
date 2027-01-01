@@ -59,6 +59,8 @@ jobs:
     # 30 for publishing. The rest is for the cleanup, which assumes the role once more.
     timeout-minutes: 140
 
+    # Also what makes GitHub run the steps with pipefail. The steps below send packer-build.py's output, with stderr,
+    # through al2023_ecs/redact.py, because this log is public, and have to fail when packer-build.py does.
     defaults:
       run:
         shell: bash
@@ -67,8 +69,10 @@ jobs:
       # Tags everything the build and the gate launch, so the last step can find it whatever happened before. The
       # image carries it too, and publish refuses an image without this run's.
       BUILD_ID: "${{ github.run_id }}-${{ github.run_attempt }}"
+      # The public log shows each step's environment, so an image's ID is never in it: only whether one was given.
+      # The ID itself goes from step to step in a file, RUNNER_TEMP/image-id.
+      IMAGE_GIVEN: ${{ inputs.image_id != '' }}
       # Empty on a scheduled run: GitHub gives it no inputs.
-      IMAGE_ID_INPUT: ${{ inputs.image_id }}
       EXPECTED_KERNEL: ${{ inputs.expected_kernel }}
       FORCE_BUILD: ${{ inputs.force_build }}
       RETENTION_DRY_RUN: ${{ inputs.retention_dry_run }}
@@ -76,11 +80,11 @@ jobs:
     steps:
       - name: Check the inputs
         run: |
-          if [[ -n "$EXPECTED_KERNEL" && -z "$IMAGE_ID_INPUT" ]]; then
+          if [[ -n "$EXPECTED_KERNEL" && "$IMAGE_GIVEN" != "true" ]]; then
               echo "expected_kernel needs image_id: a build's image is gated against its own kernel_version tag" >&2
               exit 1
           fi
-          if [[ -n "$IMAGE_ID_INPUT" && ( "$FORCE_BUILD" == "true" || "$RETENTION_DRY_RUN" == "true" ) ]]; then
+          if [[ "$IMAGE_GIVEN" == "true" && ( "$FORCE_BUILD" == "true" || "$RETENTION_DRY_RUN" == "true" ) ]]; then
               echo "image_id gates an image by hand: it goes with neither force_build nor retention_dry_run" >&2
               exit 1
           fi
@@ -124,7 +128,7 @@ jobs:
           if [[ "$RETENTION_DRY_RUN" == "true" ]]; then
               args+=(--dry-run)
           fi
-          python packer-build.py retention "${args[@]}"
+          python packer-build.py retention "${args[@]}" 2>&1 | python -m al2023_ecs.redact
 
       - name: Decide whether to build
         id: detect
@@ -135,7 +139,7 @@ jobs:
           if [[ "$FORCE_BUILD" == "true" ]]; then
               args+=(--force)
           fi
-          python packer-build.py detect "${args[@]}"
+          python packer-build.py detect "${args[@]}" 2>&1 | python -m al2023_ecs.redact
 
       - name: Configure AWS Credentials for the build
         id: credentials
@@ -190,8 +194,14 @@ jobs:
         timeout-minutes: 45
         run: |
           python packer-build.py build --region "$AWS_REGION" --build-id "$BUILD_ID" \
-              --image-id-file "$RUNNER_TEMP/image-id"
-          echo "image_id=$(cat "$RUNNER_TEMP/image-id")" >> "$GITHUB_OUTPUT"
+              --image-id-file "$RUNNER_TEMP/image-id" 2>&1 | python -m al2023_ecs.redact
+
+      # From the event, not from an expression: the log would show its value.
+      - name: Take the image to gate from the inputs
+        if: inputs.image_id != ''
+        run: |
+          python -c 'import json, sys; print(json.load(sys.stdin)["inputs"]["image_id"])' \
+              < "$GITHUB_EVENT_PATH" > "$RUNNER_TEMP/image-id"
 
       # The gate gets a session of its own: it must not depend on how much of the first one the build used.
       - name: Configure AWS Credentials for the gate
@@ -208,14 +218,13 @@ jobs:
         if: inputs.image_id != '' || steps.build.outcome == 'success'
         # A gate takes about 3 minutes; al2023_ecs/gate.py bounds each wait, about 20 minutes in all.
         timeout-minutes: 30
-        env:
-          IMAGE_ID: ${{ inputs.image_id || steps.build.outputs.image_id }}
         run: |
-          args=(--region "$AWS_REGION" --build-id "$BUILD_ID" --image-id "$IMAGE_ID")
+          image_id="$(cat "$RUNNER_TEMP/image-id")"
+          args=(--region "$AWS_REGION" --build-id "$BUILD_ID" --image-id "$image_id")
           if [[ -n "$EXPECTED_KERNEL" ]]; then
               args+=(--expected-kernel "$EXPECTED_KERNEL")
           fi
-          python packer-build.py gate "${args[@]}"
+          python packer-build.py gate "${args[@]}" 2>&1 | python -m al2023_ecs.redact
 
       # Only this run's build, and only after its gate passed in this run. A gate by hand never publishes.
       - name: Configure AWS Credentials for publishing
@@ -232,9 +241,10 @@ jobs:
         # Copies to the three other regions run at once, about a minute each (measured); al2023_ecs/publish.py waits
         # up to 20 minutes for them, and making them public and writing "latest" takes seconds.
         timeout-minutes: 30
-        env:
-          IMAGE_ID: ${{ steps.build.outputs.image_id }}
-        run: python packer-build.py publish --region "$AWS_REGION" --image-id "$IMAGE_ID" --build-id "$BUILD_ID"
+        run: |
+          image_id="$(cat "$RUNNER_TEMP/image-id")"
+          python packer-build.py publish --region "$AWS_REGION" --image-id "$image_id" --build-id "$BUILD_ID" \
+              2>&1 | python -m al2023_ecs.redact
 
       # packer-build.py already removes what a failed build or gate leaves. The next two steps also run when the job
       # is cancelled or times out, when the build or the gate may have been killed before it could. A fresh session
@@ -250,7 +260,9 @@ jobs:
 
       - name: Remove what the build and the gate left behind
         if: always() && steps.cleanup-credentials.outcome == 'success'
-        run: python packer-build.py cleanup --region "$AWS_REGION" --build-id "$BUILD_ID"
+        run: |
+          python packer-build.py cleanup --region "$AWS_REGION" --build-id "$BUILD_ID" \
+              2>&1 | python -m al2023_ecs.redact
 
       # Deliberately last: retention ran first so the slots it freed were there for publishing, and change detection
       # still decided on whatever it could read. This reports what they couldn't do, without having blocked the rest.
