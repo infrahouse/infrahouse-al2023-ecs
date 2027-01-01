@@ -48,6 +48,24 @@ SUCCESS: List[Tuple[str, str]] = [
         f"{PACKER} Exiting session with sessionId: packer-build-0123456789abcdef0.",
         f"{PACKER} Exiting session with sessionId: packer-build-***.",
     ),
+    # A suffix is random: nothing says that it has a digit in it.
+    (
+        f'{PACKER} Starting portForwarding session "packer-build-abcdefghijklmnopqrstuvwxyz".',
+        f'{PACKER} Starting portForwarding session "packer-build-***".',
+    ),
+    (
+        f"{PACKER} Connection accepted for session [packer-build-abcdefghijklmnopqrstuvwxyz]",
+        f"{PACKER} Connection accepted for session [packer-build-***]",
+    ),
+    (
+        "Cannot perform start session: packer-gate-zyxwvutsrqponmlkjihgfedcba",
+        "Cannot perform start session: packer-gate-***",
+    ),
+    # Nor that it always has 26 characters: after the word, the length doesn't matter.
+    (
+        f"{PACKER} Starting session with SessionId: a.name@example-abcdefghijklmnopqrst",
+        f"{PACKER} Starting session with SessionId: a.name@example-***",
+    ),
     (f"{PACKER} + phase_verify", f"{PACKER} + phase_verify"),
     (
         f"{PACKER} ssm: SSM agent on instance i-0123456789abcdef0 disconnected (e.g. reboot), "
@@ -107,6 +125,8 @@ FAILURE: List[Tuple[str, str]] = [
 
 # What looks a little like an identifier and has to stay: a log without these says nothing.
 UNTOUCHED = [
+    "ssm: SSM agent disconnected (e.g. reboot), restarting PortForwarding session: session-manager-plugin 1.2.896.0",
+    "Running: packer build -color=false -on-error=cleanup -var-file=/tmp/al2023-ecs-abc/build.pkrvars.json .",
     "Building infrahouse-al2023-ecs-x86_64-20270101205935 from al2023-ami-ecs-hvm-2023.0.20261223-kernel-6.1-x86_64",
     "kernel 0:6.1.190-237.442.amzn2023 -> 0:6.1.192-240.417.amzn2023, build 52414604560-1",
     "version 1.2.896.0 53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e",

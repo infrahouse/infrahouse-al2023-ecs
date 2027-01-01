@@ -30,8 +30,10 @@ class LogRedactor:
         (re.compile(r"([A-Za-z]-)[0-9a-f]{17}(?![0-9A-Za-z])"), r"\1***"),
         # Resource IDs of the older, shorter kind: subnet-01234567.
         (re.compile(r"\b(ami|eni|i|igw|r|rtb|sg|snap|subnet|vol|vpc)-[0-9a-f]{8}(?![0-9A-Za-z])"), r"\1-***"),
-        # Session Manager's session IDs: the session's name and 26 characters, a digit among them.
-        (re.compile(r"([A-Za-z0-9]-)(?=[a-z]*[0-9])[0-9a-z]{26}(?![0-9A-Za-z])"), r"\1***"),
+        # Session Manager's session IDs: the session's name, and 26 letters and digits.
+        (re.compile(r"([A-Za-z0-9]-)[0-9a-z]{26}(?![0-9A-Za-z])"), r"\1***"),
+        # The same where the log says that it's a session, should their length change: SessionId: a-name-...
+        (re.compile(r"((?i:session|sessionid)[\s:\"'\[]+[\w+=,.@-]*-)[0-9a-z]{16,}(?![0-9A-Za-z])"), r"\1***"),
         # IDs of ECS container instances and tasks, and the machine ID.
         (re.compile(r"(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])"), "***"),
         # IAM's unique IDs of roles, users and access keys.
