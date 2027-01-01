@@ -56,14 +56,22 @@ phase_verify() {
     python3 "${PATCH_SCRIPT}" verify-boot --facts "${FACTS_FILE}"
 }
 
+remove_ecs_container() {
+    # An empty answer means there is no such container. An error means nothing of the kind: the container's
+    # configuration and logs may still be on the disk, so a failed query ends the phase, and so does a failed removal.
+    local containers container
+    containers=$(docker container ls --all --quiet --filter name=ecs-agent)
+    for container in ${containers}; do
+        docker rm --force "${container}"
+    done
+}
+
 remove_ecs_state() {
     # This instance booted the ECS image twice; the agent ran both times. AWS's guidance for an image made
     # from a container instance: it must not carry /var/lib/ecs/data, or instances launched from it start
     # with this instance's agent state. ecs-init replaces the stopped agent container at the next start.
     stop_ecs_agent
-    if docker container inspect ecs-agent >/dev/null 2>&1; then
-        docker rm --force ecs-agent
-    fi
+    remove_ecs_container
     systemctl stop docker.socket docker containerd
     rm -rf /var/lib/ecs/data/* /var/log/ecs/*
     # containerd's database keeps the removed container's record in its free pages, this instance's host name in
@@ -140,12 +148,19 @@ phase_cleanup() {
     remove_ssm_state
 }
 
-case "${PHASE:-}" in
-    patch) phase_patch ;;
-    verify) phase_verify ;;
-    cleanup) phase_cleanup ;;
-    *)
-        echo "FATAL: PHASE must be patch, verify or cleanup; got '${PHASE:-}'" >&2
-        exit 1
-        ;;
-esac
+main() {
+    case "${PHASE:-}" in
+        patch) phase_patch ;;
+        verify) phase_verify ;;
+        cleanup) phase_cleanup ;;
+        *)
+            echo "FATAL: PHASE must be patch, verify or cleanup; got '${PHASE:-}'" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# Sourced, by tests/test_provision.py, the script only defines its functions.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi
