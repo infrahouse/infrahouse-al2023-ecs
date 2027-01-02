@@ -174,8 +174,8 @@ jobs:
           # To update: download that version's .deb and .deb.sig, check the signature with AWS's key as
           # https://docs.aws.amazon.com/systems-manager/latest/userguide/install-plugin-linux-verify-signature.html
           # says, then set both values here, the checksum from `sha256sum session-manager-plugin.deb`.
-          SESSION_MANAGER_PLUGIN_VERSION: "1.2.896.0"
-          SESSION_MANAGER_PLUGIN_SHA256: "53f51fcc67314a4bf85888a38a3967cd41f8d0f28a60a9469a63acf935ba713e"
+          SESSION_MANAGER_PLUGIN_VERSION: "1.2.936.0"
+          SESSION_MANAGER_PLUGIN_SHA256: "f042771a760edf8397c05bcd163179b60016ef2c374cab8df3d9da91e5da6200"
         run: |
           set -euo pipefail
           plugin_dir="$RUNNER_TEMP/session-manager-plugin"
