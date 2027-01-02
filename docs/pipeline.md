@@ -556,6 +556,6 @@ make test        # unit tests
 * [Packer](https://www.packer.io/) >= 1.10.0, with the
   [Amazon plugin](https://github.com/hashicorp/packer-plugin-amazon) 1.8.4 (`packer init .`)
 * [session-manager-plugin](https://github.com/aws/session-manager-plugin), which Packer runs to reach the build
-  instance; the workflow fetches its own, 1.2.896.0
+  instance; the workflow fetches its own, 1.2.936.0
 * Python 3 with `requirements.txt` (`requirements-dev.txt` for development)
 * [ShellCheck](https://www.shellcheck.net/) for `make lint`
